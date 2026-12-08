@@ -1,0 +1,36 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the light test set
+        run: |
+          python -m pip install --upgrade pip
+          # Speech models (moonshine, faster-whisper) are not needed to import
+          # the suite. requirements.txt pins them, so this job installs the
+          # runtime pieces the tests actually import, plus the sibling pins.
+          pip install \
+            'pytest>=8' \
+            'pytest-asyncio>=0.23' \
+            'websockets>=14' \
+            'pyyaml>=6' \
+            'numpy>=1.24' \
+            'aiortc>=1.9'
+          pip install \
+            'agent-phone @ git+https://github.com/cryptonomicsed-byte/agent-phone.git@39d91960ba70c0be2da9bab6c271530d896a9507' \
+            'minipae @ git+https://github.com/cryptonomicsed-byte/minipae.git@99eb98bf9fa4e679067f512d1e2595557cfc574a'
+
+      - name: Run pytest
+        run: PYTHONPATH=src python -m pytest -q
