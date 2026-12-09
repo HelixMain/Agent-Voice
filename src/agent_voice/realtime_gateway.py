@@ -75,7 +75,7 @@ class AgentDirectory:
     def resolve(self, voice: str) -> dict | None:
         """Return the card for a flow's voice value.
 
-        ""              -> the default card (may be None: instructions-only agent)
+        ""              -> the --card default (None if none was given: session refused)
         "helix:<ref>"   -> that business's card; LookupError if there is none
         anything else   -> LookupError (this gateway has no vendor voices)
         """
@@ -244,15 +244,27 @@ class Session:
                 self.card = self.gw.directory.resolve(str(voice))
             except LookupError as e:
                 # Fail closed: never answer one business's line as a generic agent.
-                log.warning("session %s refused: %s", self.id, e)
-                self.agent_ok = False
-                await self.error("agent_not_found", str(e))
-                await self.ws.close(code=1008, reason="agent not found")
+                await self._refuse_agent(str(e))
                 return
+        if self.card is None:
+            # Fail closed: the flow named no helix:<ref> (or named an empty one)
+            # and the gateway has no --card default. Refuse instead of answering
+            # as a generic assistant.
+            await self._refuse_agent(
+                "this call names no HELIX agent (voice 'helix:<card id or company>') "
+                "and the gateway has no --card default")
+            return
         detection = (audio.get("input") or {}).get("turn_detection", s.get("turn_detection"))
         if isinstance(detection, dict) and detection.get("create_response") is False:
             self.creates_response = False
         await self.send({"type": "session.updated", "session": {"id": self.id}})
+
+    async def _refuse_agent(self, message: str) -> None:
+        """Send an agent_not_found error and close the session (code 1008)."""
+        log.warning("session %s refused: %s", self.id, message)
+        self.agent_ok = False
+        await self.error("agent_not_found", message)
+        await self.ws.close(code=1008, reason="agent not found")
 
     async def _on_input_audio_buffer_append(self, event: dict) -> None:
         try:
@@ -346,6 +358,13 @@ class Session:
                              "response": {"id": task.get_name(), "status": "cancelled"}})
 
     async def _start_response(self, direction: str | None) -> None:
+        if self.card is None:
+            # No session.update named an agent and there is no --card default
+            # (e.g. response.create arrived before any session.update).
+            await self._refuse_agent(
+                "this call names no HELIX agent (voice 'helix:<card id or company>') "
+                "and the gateway has no --card default")
+            return
         if self.response_task is not None and not self.response_task.done():
             return                                   # one response at a time
         rid = self._next("resp")
@@ -477,7 +496,8 @@ def main() -> int:
     ap.add_argument("--companies", default=os.environ.get("HELIX_COMPANIES_ROOT", "/etc/helix/companies"),
                     help="directory of <company>/card.json, selected per call by voice 'helix:<ref>'")
     ap.add_argument("--card", default=None,
-                    help="card used when a flow names no voice (omit to require helix:<ref>)")
+                    help="card used when a flow names no voice; if omitted, a session "
+                         "that names no helix:<ref> is refused")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 

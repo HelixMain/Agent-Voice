@@ -273,3 +273,40 @@ async def test_caller_talking_over_the_agent_cancels_the_response(companies):
 def test_gateway_never_runs_without_a_key(companies):
     with pytest.raises(ValueError):
         Gateway("", AgentDirectory(str(companies)), FakeSTT(), FakeTTS(), FakeChat())
+
+
+@pytest.mark.parametrize("update", [None, session_update(None), session_update("")])
+async def test_no_voice_and_no_card_default_is_refused(companies, update):
+    """A flow that names no helix:<ref>, with no --card default, is refused rather
+    than answered as a generic assistant."""
+    server, url, chat = await start(companies)
+    try:
+        async with connect(url, additional_headers=auth()) as ws:
+            await until(ws, "session.created")
+            if update is not None:
+                await ws.send(json.dumps(update))
+            await ws.send(json.dumps({"type": "response.create"}))       # opening turn
+            err = await until(ws, "error")
+            assert err["error"]["code"] == "agent_not_found"
+            with pytest.raises(ConnectionClosed):
+                while True:
+                    await asyncio.wait_for(ws.recv(), 5)
+            assert chat.calls == []
+    finally:
+        server.close()
+
+
+async def test_no_voice_uses_the_card_default(companies):
+    server, url, chat = await start(companies, default_card=CARD)
+    try:
+        async with connect(url, additional_headers=auth()) as ws:
+            await until(ws, "session.created")
+            await ws.send(json.dumps(session_update(None)))
+            await until(ws, "session.updated")
+            await ws.send(json.dumps({"type": "response.create"}))
+            done = await until(ws, "response.done")
+            assert done["response"]["status"] == "completed"
+            assert "Santino's Pizza" in chat.calls[0][0][0]["content"]
+    finally:
+        server.close()
+

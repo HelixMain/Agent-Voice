@@ -70,7 +70,9 @@ Call center settings: `AICC_PROVIDER=gateway`,
 provider, only the flow's settings. Set the flow's `voice` to
 `helix:<card id>` or `helix:<company directory name>`; the gateway grounds the
 call on that card. A reference it cannot resolve is refused, not answered
-generically. The flow's own instructions are added as directions for the call,
+generically. If a flow names no `voice`, the call uses the card given with
+`--card`; if the gateway was started without `--card`, that session is refused
+too. The flow's own instructions are added as directions for the call,
 and its tools (transfer to a person, HTTP tools) are offered to the model and
 executed by the call center.
 
