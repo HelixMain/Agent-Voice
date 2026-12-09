@@ -22,6 +22,15 @@ numpy>=1.24.0
 moonshine-voice>=0.1.5
 faster-whisper>=1.0.0
 
+# Audio resampling (PyAV) and the LLM client used by the Realtime Gateway.
+av>=12.0.0
+openai>=1.0.0
+
+# TTS. piper-tts is the pip name of the `piper` module (tts.py imports
+# piper.voice); edge-tts is the fallback.
+piper-tts>=1.2.0
+edge-tts>=6.1.0
+
 # Sibling repos, pinned.
 # HTTP bridge (AGENT_VOICE_HTTP_PORT activates it)
 fastapi>=0.115.0
