@@ -310,3 +310,25 @@ async def test_no_voice_uses_the_card_default(companies):
     finally:
         server.close()
 
+
+def test_history_trim_drops_a_leading_orphan_tool_message():
+    from agent_voice.realtime_gateway import MAX_HISTORY, Session
+
+    class GW:
+        directory = AgentDirectory(None, CARD)
+
+    s = Session(None, GW())
+    s.history = [
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "x", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    # Fill so that the cut falls right after the assistant tool-call message.
+    s.history += [{"role": "user" if i % 2 == 0 else "assistant", "content": str(i)}
+                  for i in range(MAX_HISTORY - 1)]
+    assert s.history[-MAX_HISTORY:][0]["role"] == "tool"          # the cut creates the orphan
+    msgs = s._messages(None)
+    assert msgs[0]["role"] == "system"
+    assert msgs[1]["role"] != "tool"
+    assert msgs[1] == {"role": "user", "content": "0"}

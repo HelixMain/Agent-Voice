@@ -374,7 +374,12 @@ class Session:
         messages = [{"role": "system", "content": self.system_prompt()}]
         # Tool outputs that never arrived would make the history invalid for the model.
         open_ids = set(self.pending_calls)
-        for m in self.history[-MAX_HISTORY:]:
+        recent = self.history[-MAX_HISTORY:]
+        # The cut can land between an assistant tool call and its result, leaving
+        # a leading `tool` message with no call before it, which chat APIs reject.
+        while recent and recent[0].get("role") == "tool":
+            recent = recent[1:]
+        for m in recent:
             if m.get("role") == "assistant" and m.get("tool_calls"):
                 if any(c["id"] in open_ids for c in m["tool_calls"]):
                     continue
