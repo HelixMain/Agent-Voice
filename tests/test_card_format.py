@@ -218,3 +218,70 @@ version: 1
 ''')
     card = _load_card(path)
     assert card["identity"]["name"] == "Anchor Name"
+
+
+def test_load_card_md_0_2_real_emitter_shape_grounds_prompt(tmp_path):
+    """Real settled 0.2 shape: 10 Identity bullets, tagline as a blockquote
+    under the title (NOT a bullet), and PLAIN machine anchors (no @2)."""
+    path = _write(tmp_path, "CARD.md", '''---
+format: business-card/0.2
+id: demo-cafe
+version: 1
+---
+# Demo Cafe
+> Coffee by the station
+
+## Identity
+- **Name:** Demo Cafe
+- **Pitch:** A neighbourhood cafe serving slow coffee and day-old pastries, baked fresh each morning
+- **Mission:** Everyone deserves a warm welcome
+- **Founded:** 2019
+- **Values:** warm, honest
+- **Address:** 12 High Street
+- **Phone:** 555-0100
+- **Email:** hello@demo.example
+- **Timezone:** Europe/London
+- **Source:** https://demo.example
+
+## Voice
+- **Tone:** warm, neighbourly
+- **Don't:** sound cold
+
+## Offer
+- **Coffee** · kind: drink · price: null
+<!-- machine:offering {"name":"Coffee","kind":"drink","price":null} -->
+
+## Policy
+- **refunds:** Ask the manager.
+<!-- machine:policy {"topic":"refunds","rule":"Ask the manager."} -->
+
+## Knowledge
+- **Parking:** Free parking behind the shop
+<!-- machine:knowledge {"topic":"parking","text":"Free parking behind the shop"} -->
+''')
+    card = _load_card(path)
+    ident = card["identity"]
+    # Tagline came from the blockquote, not a bullet.
+    assert ident["tagline"] == "Coffee by the station"
+    assert ident["name"] == "Demo Cafe"
+    # Settled semantic mappings (pitch/address/source canonical JSON keys).
+    assert ident["pitch"].startswith("A neighbourhood cafe")
+    assert ident["elevator_pitch"] == ident["pitch"]
+    assert ident["location"] == "12 High Street"
+    assert ident["website"] == "https://demo.example"
+    # Remaining bullets are preserved as slugs (not yet prompt-consumed).
+    for slug in ("mission", "founded", "values", "phone", "email", "timezone"):
+        assert ident[slug], slug
+    # Plain anchors (no @suffix) load through the voice path unchanged.
+    assert card["offerings"][0]["name"] == "Coffee"
+    assert card["policies"][0]["rule"] == "Ask the manager."
+    assert card["knowledge"][0]["text"] == "Free parking behind the shop"
+    # Grounding: prompt + opening use tagline; without a tagline the same
+    # prompt falls back to the mapped elevator_pitch.
+    prompt = build_voice_system_prompt(card)
+    assert "About the business: Coffee by the station" in prompt
+    assert "Coffee" in prompt and "Ask the manager." in prompt
+    assert "Avoid: sound cold." in prompt
+    no_tagline = {**card, "identity": {k: v for k, v in ident.items() if k != "tagline"}}
+    assert "A neighbourhood cafe" in build_voice_system_prompt(no_tagline)
+    assert opening_line(card).startswith("Thanks for calling Demo Cafe!")

@@ -133,6 +133,9 @@ def _load_card(card_path: str) -> dict:
         # raw_decode (not a non-greedy regex) so nested objects and strings
         # containing '}' inside an anchor payload parse correctly. A malformed
         # acting-layer anchor fails closed, like an unsupported format.
+        # Tags are matched by base name, so the settled plain form
+        # (`<!-- machine:offering {...} -->`, no @version suffix) and any
+        # `@n` suffixed variant both load through this one path.
         decoder = json.JSONDecoder()
         for m in re.finditer(r"<!-- machine:([\w@.-]+) (\{)", body):
             tag = m.group(1)
@@ -160,6 +163,26 @@ def _load_card(card_path: str) -> dict:
                     bullet_ident[key] = value.strip()
         if card.get("format") == CARD_FORMAT_CURRENT:
             ident = bullet_ident or anchor_ident
+            # 0.2 emitter semantics (settled with card-protocol):
+            #   * Tagline is NOT a bullet — it is a `> tagline` blockquote
+            #     under the # Title. Only fill tagline if no bullet gave one.
+            #   * Pitch bullet slug is `pitch`; the JSON/prompt key this
+            #     agent consumes is `elevator_pitch`.
+            #   * Address slug maps to JSON `location`; Source slug maps to
+            #     JSON `website`. (Parsed data only — the voice prompt does
+            #     not consume location/website/mission/founded/values/
+            #     phone/email/timezone yet; see pipeline.py.)
+            if not ident.get("tagline"):
+                head = re.split(r"(?m)^## ", body, maxsplit=1)[0]
+                quote = [ln.lstrip("> ").strip() for ln in head.splitlines()
+                         if ln.strip().startswith(">")]
+                if quote:
+                    ident = {**ident, "tagline": " ".join(quote)}
+            for slug, canonical in (("pitch", "elevator_pitch"),
+                                    ("address", "location"),
+                                    ("source", "website")):
+                if ident.get(slug) and not ident.get(canonical):
+                    ident = {**ident, canonical: ident[slug]}
         else:
             ident = anchor_ident or bullet_ident
         if ident:

@@ -120,6 +120,35 @@ version: 2
         self.assertIn("Demo Cafe", prompt)
         self.assertIn("Avoid: sound cold.", prompt)
 
+    def test_loads_real_0_2_shape_blockquote_tagline_and_plain_anchors(self):
+        md = '''---
+format: business-card/0.2
+id: demo
+version: 1
+---
+# Demo Cafe
+> Coffee by the station
+
+## Identity
+- **Name:** Demo Cafe
+- **Pitch:** Slow coffee by the station
+- **Address:** 12 High Street
+- **Source:** https://demo.example
+
+## Offer
+<!-- machine:offering {"name":"Coffee","kind":"drink","price":null} -->
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "CARD.md"
+            path.write_text(md)
+            card = _load_card(str(path))
+        self.assertEqual(card["identity"]["tagline"], "Coffee by the station")
+        self.assertEqual(card["identity"]["elevator_pitch"], "Slow coffee by the station")
+        self.assertEqual(card["identity"]["location"], "12 High Street")
+        self.assertEqual(card["identity"]["website"], "https://demo.example")
+        self.assertEqual(card["offerings"][0]["name"], "Coffee")
+        self.assertIn("Coffee by the station", build_voice_system_prompt(card))
+
     def test_json_card_tier_and_null_prices_are_not_changed(self):
         card = {"id": "demo", "offerings": [{"name": "Coffee", "price": None}]}
         with tempfile.TemporaryDirectory() as directory:

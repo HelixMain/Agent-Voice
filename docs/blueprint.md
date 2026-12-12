@@ -51,8 +51,12 @@ owns the media endpoint, the pipeline, and the caller page.
 - A present but unsupported `format` fails closed (raise). Supported:
   `business-card/0.2` (current, primary) and `business-card/0.1`
   (legacy read-only). Identity branches on the frontmatter format:
-  0.2 reads Identity bullets (no `identity_value` anchor is emitted);
-  0.1 reads `identity_value` anchors, with bullets as fallback.
+  0.2 reads Identity bullets (no `identity_value` anchor is emitted;
+  tagline comes from the `> tagline` blockquote under the title, Pitch
+  maps to `elevator_pitch`, Address to `location`, Source to `website`);
+  0.1 reads `identity_value` anchors, with bullets as fallback. Machine
+  anchors are matched by plain base tag (`machine:offering {...}`), with
+  any `@n` suffix also accepted.
   A missing `format` (compiled `card.json`) warns loudly and loads.
 - Malformed acting-layer anchor JSON fails closed.
 - Offerings with a null price are prompted as price NOT CONFIRMED; the

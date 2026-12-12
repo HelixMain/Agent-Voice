@@ -34,7 +34,10 @@ Set `AGENT_VOICE_CARD` to a `card.json` or a `CARD.md`.
 - A present, unsupported `format` fails closed. Supported:
   `business-card/0.2` (current) and `business-card/0.1` (legacy).
   Identity branches on format: 0.2 reads Identity bullets (it emits
-  no `identity_value` anchor); 0.1 reads `identity_value` anchors.
+  no `identity_value` anchor; tagline is the blockquote under the
+  title, Pitch maps to `elevator_pitch`); 0.1 reads
+  `identity_value` anchors. Machine anchors use plain base tags
+  (`machine:offering {...}`).
   Malformed acting-layer anchor JSON also fails closed. A missing
   `format` warns loudly (the compiled `card.json` case).
 - Offerings with null prices are never quoted; the prompt says the
