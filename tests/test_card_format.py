@@ -17,7 +17,7 @@ from agent_voice.__main__ import (
     _load_card,
     validate_card_format,
 )
-from agent_voice.pipeline import build_voice_system_prompt
+from agent_voice.pipeline import build_voice_system_prompt, opening_line
 
 
 # ---------------------------------------------------------------------------
@@ -25,19 +25,22 @@ from agent_voice.pipeline import build_voice_system_prompt
 
 def test_current_format_is_supported():
     assert CARD_FORMAT_CURRENT in CARD_FORMAT_SUPPORTED
-    assert CARD_FORMAT_CURRENT == "business-card/0.1"
+    assert CARD_FORMAT_CURRENT == "business-card/0.2"
 
 
-def test_upstream_0_2_is_known_but_not_supported():
-    # card-protocol upstream is at 0.2; helixmain has deliberately NOT adopted it.
-    assert "business-card/0.2" in CARD_FORMAT_KNOWN_UNSUPPORTED
-    assert "business-card/0.2" not in CARD_FORMAT_SUPPORTED
+def test_0_2_is_current_and_0_1_is_supported_legacy():
+    # card-protocol settled its version truth as 0.2 (primary here);
+    # 0.1 stays supported as a legacy read-only path.
+    assert "business-card/0.2" in CARD_FORMAT_SUPPORTED
+    assert "business-card/0.1" in CARD_FORMAT_SUPPORTED
+    assert "business-card/0.2" not in CARD_FORMAT_KNOWN_UNSUPPORTED
 
 
 # ---------------------------------------------------------------------------
 # validate_card_format
 
 def test_supported_format_returns_it():
+    assert validate_card_format({"format": "business-card/0.2"}) == "business-card/0.2"
     assert validate_card_format({"format": "business-card/0.1"}) == "business-card/0.1"
 
 
@@ -48,15 +51,15 @@ def test_unknown_format_fails_closed():
     msg = str(ei.value)
     assert "9.9" in msg
     assert "bad.md" in msg
-    assert "business-card/0.1" in msg  # tells the operator what IS supported
+    assert "business-card/0.2" in msg  # tells the operator what IS supported
 
 
-def test_known_upstream_format_fails_closed_with_specific_message():
+def test_future_format_fails_closed():
     with pytest.raises(ValueError) as ei:
-        validate_card_format({"format": "business-card/0.2"}, "upstream.md")
+        validate_card_format({"format": "business-card/0.3"}, "future.md")
     msg = str(ei.value)
-    assert "0.2" in msg
-    assert "does not support yet" in msg
+    assert "0.3" in msg
+    assert "business-card/0.2" in msg
 
 
 def test_absent_format_warns_but_does_not_raise(caplog):
@@ -148,3 +151,70 @@ def test_voice_prompt_includes_card_voice_donts():
     })
     assert "Avoid: sound cold." in prompt
     assert "Words to avoid: awesome." in prompt
+
+
+def test_load_card_md_0_2_bullets_and_anchors_ground_prompt(tmp_path):
+    """0.2: identity comes from bullets (no identity_value anchor);
+    offering/policy/knowledge come from @2 machine anchors."""
+    path = _write(tmp_path, "CARD.md", '''---
+format: business-card/0.2
+id: dna_02
+version: 2
+---
+# Demo Cafe
+
+## Identity
+- **Name:** Demo Cafe
+- **Tagline:** Coffee by the station
+
+## Voice
+- **Tone:** warm, neighbourly
+- **Don't:** sound cold
+
+## Offer
+- **Coffee** · kind: drink · price: null
+<!-- machine:offering@2 {"name":"Coffee","kind":"drink","price":null} -->
+
+## Policy
+- **refunds:** Ask the manager.
+<!-- machine:policy@2 {"topic":"refunds","rule":"Ask the manager."} -->
+
+## Knowledge
+<!-- machine:knowledge@2 {"topic":"parking","text":"Free parking behind the shop"} -->
+
+## Operations
+- **Hours:** Mon-Fri 9-5
+''')
+    card = _load_card(path)
+    assert card["format"] == "business-card/0.2"
+    assert card["identity"]["name"] == "Demo Cafe"
+    assert card["identity"]["tagline"] == "Coffee by the station"
+    assert card["voice"]["tone"] == ["warm", "neighbourly"]
+    assert card["voice"]["donts"] == ["sound cold"]
+    assert card["offerings"][0]["name"] == "Coffee"
+    assert card["policies"][0]["rule"] == "Ask the manager."
+    assert card["knowledge"][0]["topic"] == "parking"
+    assert card["operations"]["hours"] == "Mon-Fri 9-5"
+    prompt = build_voice_system_prompt(card)
+    assert "Demo Cafe" in prompt
+    assert "Coffee" in prompt
+    assert "Avoid: sound cold." in prompt
+    assert "parking: Free parking behind the shop" in prompt
+    assert "hours: Mon-Fri 9-5" in prompt
+    assert opening_line(card).startswith("Thanks for calling Demo Cafe!")
+
+
+def test_load_card_md_0_1_identity_anchor_wins_over_bullet(tmp_path):
+    """Branch proof: on a 0.1 card the identity_value anchor stays
+    authoritative even when a same-labelled bullet disagrees."""
+    path = _write(tmp_path, "CARD.md", '''---
+format: business-card/0.1
+id: dna_legacy
+version: 1
+---
+## Identity
+- **Name:** Bullet Name
+<!-- machine:identity_value@1 {"key":"name","text":"Anchor Name"} -->
+''')
+    card = _load_card(path)
+    assert card["identity"]["name"] == "Anchor Name"

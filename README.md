@@ -31,10 +31,12 @@ Set `AGENT_VOICE_CARD` to a `card.json` or a `CARD.md`.
   `knowledge`) are parsed into the same acting-layer card used for
   prompt grounding; Voice/Operations bullets supply tone, donts,
   lexicon, hours, and channel.
-- A present, unsupported `format` fails closed. Supported today:
-  `business-card/0.1`. Malformed acting-layer anchor JSON also fails
-  closed. A missing `format` warns loudly (the compiled `card.json`
-  case).
+- A present, unsupported `format` fails closed. Supported:
+  `business-card/0.2` (current) and `business-card/0.1` (legacy).
+  Identity branches on format: 0.2 reads Identity bullets (it emits
+  no `identity_value` anchor); 0.1 reads `identity_value` anchors.
+  Malformed acting-layer anchor JSON also fails closed. A missing
+  `format` warns loudly (the compiled `card.json` case).
 - Offerings with null prices are never quoted; the prompt says the
   price is not confirmed.
 

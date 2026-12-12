@@ -49,7 +49,10 @@ owns the media endpoint, the pipeline, and the caller page.
   acting-layer anchors are read (`identity_value`, `offering`,
   `policy`, `knowledge`); appendix/provenance anchors are not quotable.
 - A present but unsupported `format` fails closed (raise). Supported:
-  `business-card/0.1`; `business-card/0.2` is known but not supported.
+  `business-card/0.2` (current, primary) and `business-card/0.1`
+  (legacy read-only). Identity branches on the frontmatter format:
+  0.2 reads Identity bullets (no `identity_value` anchor is emitted);
+  0.1 reads `identity_value` anchors, with bullets as fallback.
   A missing `format` (compiled `card.json`) warns loudly and loads.
 - Malformed acting-layer anchor JSON fails closed.
 - Offerings with a null price are prompted as price NOT CONFIRMED; the
@@ -82,7 +85,7 @@ With dependencies installed and `PYTHONPATH=src`:
 
 - Live relay reachability depends on the configured relays; the
   default relay is a HelixMain host, not a public guarantee.
-- CARD format 0.2 cards are refused until the parser adopts them;
-  interface changes are coordinated via Bino.
+- CARD formats newer than 0.2 are refused (fail closed) until the
+  parser adopts them; interface changes are coordinated via Bino.
 - The HTTP bridge replies through the same CardGroundedAgent; it is a
   chat bridge, not a substitute for a verified WebRTC call.

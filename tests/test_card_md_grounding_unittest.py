@@ -89,6 +89,37 @@ id: demo
             with self.assertRaises(ValueError):
                 _load_card(str(path))
 
+    def test_loads_0_2_card_from_bullets_and_at2_anchors(self):
+        md = '''---
+format: business-card/0.2
+id: demo
+version: 2
+---
+# Demo Cafe
+
+## Identity
+- **Name:** Demo Cafe
+- **Tagline:** Coffee by the station
+
+## Voice
+- **Tone:** warm, neighbourly
+- **Don't:** sound cold
+
+## Offer
+<!-- machine:offering@2 {"name":"Coffee","kind":"drink","price":null} -->
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "CARD.md"
+            path.write_text(md)
+            card = _load_card(str(path))
+        self.assertEqual(card["format"], "business-card/0.2")
+        self.assertEqual(card["identity"]["name"], "Demo Cafe")
+        self.assertEqual(card["identity"]["tagline"], "Coffee by the station")
+        self.assertEqual(card["offerings"][0]["name"], "Coffee")
+        prompt = build_voice_system_prompt(card)
+        self.assertIn("Demo Cafe", prompt)
+        self.assertIn("Avoid: sound cold.", prompt)
+
     def test_json_card_tier_and_null_prices_are_not_changed(self):
         card = {"id": "demo", "offerings": [{"name": "Coffee", "price": None}]}
         with tempfile.TemporaryDirectory() as directory:

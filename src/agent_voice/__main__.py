@@ -55,14 +55,18 @@ def _load_or_create_seckey(state_dir: Path) -> bytes:
 #   * warn loudly when it is ABSENT (the card.json case), so the gap shows up
 #     in the log rather than silently grounding calls on an unlabelled card.
 #
-# helixmain emits `business-card/0.1` (decision A: 0.1 stays the production
-# format until 0.2 is implemented end-to-end). Upstream card-protocol is at
-# `business-card/0.2` (Tier Annex) — a known format this agent does not ground
-# on yet. See agent-os/contracts/card-format-compatibility.md.
+# card-protocol's settled current format is `business-card/0.2`; this agent
+# grounds on it as the primary path. `business-card/0.1` remains supported as
+# a legacy read-only path. The two formats differ in where identity lives:
+# 0.2 carries Identity as human-readable bullets (no identity_value anchor),
+# while 0.1 identity_value anchors are authoritative — _load_card branches
+# on the frontmatter format accordingly. Any other present format fails
+# closed. See agent-os/contracts/card-format-compatibility.md.
 # ---------------------------------------------------------------------------
-CARD_FORMAT_CURRENT = "business-card/0.1"
-CARD_FORMAT_SUPPORTED = frozenset({CARD_FORMAT_CURRENT})
-CARD_FORMAT_KNOWN_UNSUPPORTED = frozenset({"business-card/0.2"})
+CARD_FORMAT_CURRENT = "business-card/0.2"
+CARD_FORMAT_LEGACY = "business-card/0.1"
+CARD_FORMAT_SUPPORTED = frozenset({CARD_FORMAT_CURRENT, CARD_FORMAT_LEGACY})
+CARD_FORMAT_KNOWN_UNSUPPORTED = frozenset()
 
 
 def validate_card_format(card: dict, card_path: str = "<card>") -> str | None:
@@ -100,6 +104,8 @@ def _load_card(card_path: str) -> dict:
     .json  — parsed directly; must have offerings/identity/voice at top level.
     .md    — YAML frontmatter plus protocol machine anchors. Anchors preserve
              the compiler's structured acting-layer data for prompt grounding.
+             Identity branches on format: 0.2 reads Identity bullets, 0.1
+             reads identity_value anchors (bullets as fallback).
 
     Either way the card's `format` is validated (fail closed on a present but
     unsupported format; warn when absent) — see validate_card_format.
@@ -138,8 +144,24 @@ def _load_card(card_path: str) -> dict:
             except json.JSONDecodeError as exc:
                 raise ValueError(f"invalid CARD.md machine anchor {tag}: {exc}") from exc
             anchors[base].append(obj)
-        ident = {item["key"]: item["text"] for item in anchors["identity_value"]
-                 if isinstance(item, dict) and "key" in item and "text" in item}
+        # Identity source branches on the frontmatter format:
+        #   0.2 (current): no identity_value anchor is emitted; Identity is
+        #                  human-readable `**Label:** value` bullets.
+        #   0.1 (legacy):  identity_value anchors are authoritative;
+        #                  bullets are only a fallback when no anchor exists.
+        anchor_ident = {item["key"]: item["text"] for item in anchors["identity_value"]
+                        if isinstance(item, dict) and "key" in item and "text" in item}
+        bullet_ident = {}
+        identity_section = re.search(r"^## Identity\s*\n(.*?)(?=^## |\Z)", body, re.M | re.S)
+        if identity_section:
+            for label, value in re.findall(r"^- \*\*([^*]+):\*\*\s*(.+)$", identity_section.group(1), re.M):
+                key = re.sub(r"[^a-z0-9]+", "_", label.strip().lower()).strip("_")
+                if key:
+                    bullet_ident[key] = value.strip()
+        if card.get("format") == CARD_FORMAT_CURRENT:
+            ident = bullet_ident or anchor_ident
+        else:
+            ident = anchor_ident or bullet_ident
         if ident:
             card["identity"] = ident
         voice = {}
