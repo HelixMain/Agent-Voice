@@ -17,6 +17,7 @@ from agent_voice.__main__ import (
     _load_card,
     validate_card_format,
 )
+from agent_voice.pipeline import build_voice_system_prompt
 
 
 # ---------------------------------------------------------------------------
@@ -106,3 +107,44 @@ def test_load_card_json_with_unknown_format_rejected(tmp_path):
                   json.dumps({"id": "dna_json", "format": "business-card/9.9"}))
     with pytest.raises(ValueError):
         _load_card(path)
+
+
+def test_load_card_md_restores_machine_anchors_and_voice_fields(tmp_path):
+    path = _write(tmp_path, "CARD.md", '''---
+format: business-card/0.1
+id: dna_ok
+version: 1
+---
+# Demo Cafe
+
+## Identity
+- **Name:** Demo Cafe
+<!-- machine:identity_value@1 {"key":"name","text":"Demo Cafe"} -->
+
+## Voice
+- **Tone:** warm, neighbourly
+- **Don't:** sound cold
+
+## Offer
+- **Coffee** · kind: drink · price: null
+<!-- machine:offering@1 {"name":"Coffee","kind":"drink","price":null} -->
+
+## Policy
+- **refunds:** Ask the manager.
+<!-- machine:policy@1 {"topic":"refunds","rule":"Ask the manager."} -->
+''')
+    card = _load_card(path)
+    assert card["identity"]["name"] == "Demo Cafe"
+    assert card["voice"]["tone"] == ["warm", "neighbourly"]
+    assert card["voice"]["donts"] == ["sound cold"]
+    assert card["offerings"][0]["name"] == "Coffee"
+    assert card["policies"][0]["rule"] == "Ask the manager."
+
+
+def test_voice_prompt_includes_card_voice_donts():
+    prompt = build_voice_system_prompt({
+        "identity": {"name": "Demo Cafe"},
+        "voice": {"donts": ["sound cold"], "lexicon_never": ["awesome"]},
+    })
+    assert "Avoid: sound cold." in prompt
+    assert "Words to avoid: awesome." in prompt

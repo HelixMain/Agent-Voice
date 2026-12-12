@@ -1,49 +1,99 @@
 # agent-voice
 
-Sovereign agent voice stack. Companion to [agent-phone](https://github.com/cryptonomicsed-byte/agent-phone).
+Sovereign agent voice stack: a Nostr-signalled WebRTC voice endpoint
+with a CARD-grounded call pipeline and a browser caller. Companion to
+[agent-phone](https://github.com/cryptonomicsed-byte/agent-phone),
+which owns identity and signalling primitives.
 
-**agent-phone** owns identity + signaling (the number and the ringing).
-**agent-voice** owns media + endpoint + caller (the call itself).
+See [docs/blueprint.md](docs/blueprint.md) for the full design,
+configuration, and known limits.
 
-## Architecture
+## How a call works
 
-```
-Caller (browser)          Nostr Relays              Agent (agent_voice.py)
-     |                         |                            |
-     |--- gift-wrapped OFFER -->|                            |
-     |    (SDP, encrypted)     |--- notify ---------------->|
-     |                         |                       (decrypt, answer)
-     |<-- gift-wrapped ANSWER --|                            |
-     |                         |                            |
-     |============ WebRTC P2P audio (no relays) =============|
-     |<------------------- voice -------------------------->|
-```
+1. Caller opens `caller/index.html?npub=<agent npub>` in a browser.
+2. A WebRTC offer is sent as an encrypted, gift-wrapped Nostr event
+   via the configured relays.
+3. `agent_voice.endpoint` answers, completes the aiortc handshake, and
+   streams audio peer-to-peer (audio never touches a relay).
+4. `agent_voice.pipeline` segments speech, transcribes it (moonshine
+   by default), answers from the loaded business card only, and speaks
+   the reply (Piper first, edge-tts behind it), with barge-in.
 
-- **Signaling:** Nostr gift-wrapped events (NIP-17), via `agent-phone`.
-- **Media:** WebRTC P2P via `aiortc`. Audio never touches a relay.
-- **Brain:** CARD-grounded voice pipeline (VAD → STT → LLM → TTS).
-- **Caller:** Static web page. No app install. QR → browser → call.
+An optional HTTP bridge (`AGENT_VOICE_HTTP_PORT`) exposes
+`GET /health`, `GET /prompt`, and `POST /chat` for callers that cannot
+use WebRTC.
+
+## The card
+
+Set `AGENT_VOICE_CARD` to a `card.json` or a `CARD.md`.
+
+- CARD.md machine anchors (`identity_value`, `offering`, `policy`,
+  `knowledge`) are parsed into the same acting-layer card used for
+  prompt grounding; Voice/Operations bullets supply tone, donts,
+  lexicon, hours, and channel.
+- A present, unsupported `format` fails closed. Supported today:
+  `business-card/0.1`. Malformed acting-layer anchor JSON also fails
+  closed. A missing `format` warns loudly (the compiled `card.json`
+  case).
+- Offerings with null prices are never quoted; the prompt says the
+  price is not confirmed.
 
 ## Layout
 
 ```
 src/agent_voice/
-    __init__.py
-    endpoint.py        # Nostr subscriber + WebRTC media (GAP-1)
-    card_binding.py    # CARD.md -> Nostr npub binding (GAP-2)
-    pipeline.py        # Voice pipeline wiring (GAP-4)
-caller/
-    index.html         # Browser call page (GAP-3)
-    call.js            # nostr-tools + WebRTC
-turn/
-    turnserver.conf    # coturn config (GAP-5)
-tests/
-    test_nostr_call.py # End-to-end: Nostr offer -> WebRTC audio
+    __main__.py       Entry point: identity, relays, card, backends
+    endpoint.py       Relay subscription + WebRTC media endpoint
+    pipeline.py       Segmentation, STT, CARD-grounded LLM, TTS glue
+    tts.py            Piper (local) TTS with edge-tts fallback
+    pronunciation.py  Piper text normalisation
+    card_binding.py   CARD.md to Nostr identity binding
+    card_memory.py    Per-card memory (never breaks a call)
+    http_server.py    Optional HTTP chat bridge
+caller/index.html     Browser caller page (no install, no build)
+turn/                 coturn config + credential helper
+voices/               Bundled Piper voice model
+deploy/zeroclaw/      Example deploy config
+docs/blueprint.md     Design blueprint
+tests/                pytest suite + standalone smoke tests
+tools/check_pronunciation.py  Phoneme check (needs the Piper model)
+```
+
+## Run
+
+Install dependencies (see `requirements.txt`; sibling repos are pinned
+to commits), then:
+
+```bash
+export PYTHONPATH=src
+export AGENT_VOICE_CARD=/path/to/CARD.md   # or card.json
+export AGENT_VOICE_RELAYS=wss://...,wss://...   # optional
+export LLM_BASE_URL=... LLM_API_KEY=... LLM_MODEL=...  # for the LLM backend
+python3 -m agent_voice
+```
+
+Key environment variables: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`,
+`AGENT_VOICE_RELAYS`, `AGENT_VOICE_CARD`, `AGENT_VOICE_BACKEND`
+(`deepseek` or `echo`), `AGENT_VOICE_HTTP_PORT`,
+`AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`. Full list in
+[docs/blueprint.md](docs/blueprint.md#configuration-environment).
+
+## Tests
+
+```bash
+export PYTHONPATH=src
+python3 -m pytest tests/                # needs pytest-asyncio for async tests
+python3 tests/test_pronunciation.py     # standalone smoke, no model needed
+python3 -m unittest tests.test_card_md_grounding_unittest
 ```
 
 ## Status
 
-Phase 1 in progress. See the [sovereign voice blueprint](https://github.com/cryptonomicsed-byte/agent-voice/blob/main/docs/blueprint.md) (forthcoming).
+Phase 1 in progress. Card grounding tests pass locally; live-call
+validation depends on reaching the configured relays from the host
+running the agent. Repository stewardship and interface coordination
+are handled via Bino (see `business/AGENT-CHECKLIST.md` in the parent
+workspace).
 
 ## License
 

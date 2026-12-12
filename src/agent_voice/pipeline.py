@@ -29,6 +29,14 @@ try:
     HAS_AIORTC = True
 except ImportError:
     HAS_AIORTC = False
+    # Fallbacks so the pure-prompt / segmentation helpers stay importable (and
+    # testable) on hosts without the media stack; QueueAudioTrack.recv() still
+    # needs aiortc/av at call time.
+    class AudioStreamTrack:  # type: ignore[no-redef]
+        pass
+
+    class MediaStreamError(Exception):  # type: ignore[no-redef]
+        pass
 
 IN_RATE = 16000
 OUT_RATE = 48000
@@ -109,6 +117,12 @@ def build_voice_system_prompt(card: dict) -> str:
         L.append(f"Tone: {', '.join(tone) if isinstance(tone, list) else tone}.")
     if personality:
         L.append(f"Personality: {personality}")
+    for key, label in (("donts", "Avoid"), ("lexicon_use", "Preferred wording"),
+                       ("lexicon_never", "Words to avoid")):
+        values = voice.get(key) if isinstance(voice, dict) else None
+        if values:
+            rendered = ", ".join(map(str, values)) if isinstance(values, list) else str(values)
+            L.append(f"{label}: {rendered}.")
     L.append("")
     if offerings:
         L.append("What the business offers:")
@@ -150,6 +164,31 @@ def build_voice_system_prompt(card: dict) -> str:
             topic = p.get("topic", "")
             rule = p.get("rule", "")
             L.append(f"- {topic}: {rule}")
+    knowledge = card.get("knowledge") or []
+    if knowledge:
+        facts = []
+        for item in knowledge:
+            if isinstance(item, dict):
+                text = next((str(item[k]) for k in
+                             ("text", "statement", "rule", "content", "detail")
+                             if item.get(k)), "")
+                topic = str(item.get("topic") or item.get("title") or "").strip()
+                if text:
+                    facts.append(f"- {topic}: {text}" if topic else f"- {text}")
+            elif isinstance(item, str) and item.strip():
+                facts.append(f"- {item.strip()}")
+        if facts:
+            L.append("")
+            L.append("Known facts:")
+            L.extend(facts)
+    operations = card.get("operations")
+    if isinstance(operations, dict) and operations:
+        lines = [f"- {k}: {v}" for k, v in operations.items()
+                 if isinstance(v, (str, int, float)) and str(v).strip()]
+        if lines:
+            L.append("")
+            L.append("Operations:")
+            L.extend(lines)
     if handoff and isinstance(handoff, dict):
         channel = handoff.get("open_hours") or handoff.get("channel") or handoff.get("instruction")
         if channel:

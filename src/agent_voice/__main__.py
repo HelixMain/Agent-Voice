@@ -6,10 +6,9 @@ Config (env):
     AGENT_VOICE_STATE    state dir (default: ~/.agent-voice)
     AGENT_VOICE_RELAYS   comma-separated relay URLs
                          (default: wss://omokoda.duckdns.org:3443)
-    AGENT_VOICE_CARD     path to a card file. Accepts:
-                           - .json  — raw card JSON (id/version/offerings/voice/…)
-                           - .md    — CARD.md (only frontmatter metadata; no offerings
-                                      — use the source .json for a grounded agent)
+    AGENT_VOICE_CARD     path to card.json or CARD.md. CARD.md machine anchors
+                         are read into the same acting-layer card used to ground
+                         the voice prompt.
     AGENT_VOICE_BACKEND  "deepseek" (provider resolved from LLM_* env) or "echo"
 
 LLM provider: LLM_BASE_URL / LLM_API_KEY / LLM_MODEL — see pipeline.py.
@@ -20,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -98,9 +98,8 @@ def _load_card(card_path: str) -> dict:
     """Load a card from either a .json file or a CARD.md file.
 
     .json  — parsed directly; must have offerings/identity/voice at top level.
-    .md    — YAML frontmatter only (id/hash/status); no offerings/voice, so
-             the resulting system prompt will be generic. Use .json for a
-             fully-grounded agent.
+    .md    — YAML frontmatter plus protocol machine anchors. Anchors preserve
+             the compiler's structured acting-layer data for prompt grounding.
 
     Either way the card's `format` is validated (fail closed on a present but
     unsupported format; warn when absent) — see validate_card_format.
@@ -118,8 +117,52 @@ def _load_card(card_path: str) -> dict:
             text = f.read()
         if not text.startswith("---"):
             raise ValueError(f"CARD.md at {card_path} has no YAML frontmatter")
-        _, fm, _ = text.split("---", 2)
+        _, fm, body = text.split("---", 2)
         card = yaml.safe_load(fm)
+        card = card or {}
+        # CARD.md machine anchors are the lossless structured representation
+        # emitted beside human-readable bullets. Only acting-layer fields are
+        # loaded; appendix/provenance text is intentionally not quotable.
+        anchors = {"identity_value": [], "offering": [], "policy": [], "knowledge": []}
+        # raw_decode (not a non-greedy regex) so nested objects and strings
+        # containing '}' inside an anchor payload parse correctly. A malformed
+        # acting-layer anchor fails closed, like an unsupported format.
+        decoder = json.JSONDecoder()
+        for m in re.finditer(r"<!-- machine:([\w@.-]+) (\{)", body):
+            tag = m.group(1)
+            base = tag.split("@", 1)[0]
+            if base not in anchors:
+                continue
+            try:
+                obj, _end = decoder.raw_decode(body, m.start(2))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid CARD.md machine anchor {tag}: {exc}") from exc
+            anchors[base].append(obj)
+        ident = {item["key"]: item["text"] for item in anchors["identity_value"]
+                 if isinstance(item, dict) and "key" in item and "text" in item}
+        if ident:
+            card["identity"] = ident
+        voice = {}
+        voice_section = re.search(r"^## Voice\s*\n(.*?)(?=^## |\Z)", body, re.M | re.S)
+        if voice_section:
+            for label, values in re.findall(r"^- \*\*(Tone|Personality|Description|Don't|Use|Never):\*\*\s*(.+)$", voice_section.group(1), re.M):
+                key = {"Tone": "tone", "Personality": "personality", "Description": "description",
+                       "Don't": "donts", "Use": "lexicon_use", "Never": "lexicon_never"}[label]
+                voice[key] = ([x.strip() for x in values.split(",") if x.strip()]
+                            if label in ("Tone", "Don't", "Use", "Never") else values)
+        if voice:
+            card["voice"] = voice
+        for tag in ("offering", "policy", "knowledge"):
+            if anchors[tag]:
+                card[{"offering": "offerings", "policy": "policies", "knowledge": "knowledge"}[tag]] = anchors[tag]
+        operations = {}
+        op_section = re.search(r"^## Operations\s*\n(.*?)(?=^## |\Z)", body, re.M | re.S)
+        if op_section:
+            for label, value in re.findall(r"^- \*\*(Hours|Channel|Channels|Delivery|Catering):\*\*\s*(.+)$", op_section.group(1), re.M):
+                operations[{"Hours": "hours", "Channel": "channel", "Channels": "channels",
+                            "Delivery": "delivery_fence", "Catering": "catering"}[label]] = value
+        if operations:
+            card["operations"] = operations
     validate_card_format(card or {}, card_path)
     return card
 
@@ -155,7 +198,7 @@ async def _main() -> int:
         has_offerings = bool(card.get("offerings"))
         log.info("card loaded from %s (%s) — offerings: %s",
                  card_path, card_type,
-                 len(card.get("offerings", [])) if has_offerings else "none (md frontmatter only)")
+                 len(card.get("offerings", [])) if has_offerings else "none")
 
     backend = os.environ.get("AGENT_VOICE_BACKEND", "deepseek")
 
