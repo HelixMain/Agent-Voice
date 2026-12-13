@@ -28,4 +28,10 @@ fastapi>=0.115.0
 uvicorn>=0.30.0
 
 agent-phone @ git+https://github.com/cryptonomicsed-byte/agent-phone.git@39d91960ba70c0be2da9bab6c271530d896a9507
-minipae     @ git+https://github.com/cryptonomicsed-byte/minipae.git@99eb98bf9fa4e679067f512d1e2595557cfc574a
+# Bumped 99eb98b -> 617aa98 (Round 4 pin audit): old pin resolved but was 6
+# commits behind verified head 617aa98 (ancestor check YES); venv already
+# imports the 617aa98 sibling checkout, full suite + live call re-verified
+# against it. NOTE: 617aa98 is on origin/main (mirror) but GitHub HEAD was
+# still e3126d1 at audit time - Bino to push minipae so fresh GitHub installs
+# resolve this pin.
+minipae     @ git+https://github.com/cryptonomicsed-byte/minipae.git@617aa98a59538f70f6801e9714779d67a79c89c6
