@@ -268,3 +268,66 @@ def test_avatar_capability_honest_when_unconfigured(monkeypatch):
     cap = vmod.video_capability()
     assert cap["avatar"] is False
     assert "avatar unavailable" in cap["avatar_detail"]
+
+
+# --- SID genome binding (947f9f5) --------------------------------------------
+
+def test_genome_from_card_derivation():
+    from agent_voice.video import genome_from_card
+    assert genome_from_card(None) is None
+    assert genome_from_card({}) is None
+    assert genome_from_card({"name": "No ID Corp"}) is None
+    g = genome_from_card({"id": "demo-cafe", "name": "Demo Cafe",
+                          "format": "business-card/0.2"})
+    assert g["id"] == "demo-cafe" and g["name"] == "Demo Cafe"
+    assert g["schema_version"]  # SID requires non-empty
+    # Explicit genome document on the card passes through untouched.
+    real = {"schema_version": "sid/9", "id": "x", "extra": 1}
+    assert genome_from_card({"id": "demo-cafe", "avatar_genome": real}) == real
+
+
+def test_sid_factory_autobind_from_card(monkeypatch):
+    """AGENT_VOICE_VIDEO=avatar, nothing registered/env: SID factory is\n    bound caller-side with a genome derived from the call's CARD."""
+    import sys, types
+    import agent_voice.video as vmod
+    seen = {}
+
+    class _Src(_FakeAvatarSource):
+        pass
+
+    def factory(genome):
+        seen["genome"] = genome
+        return _Src()
+
+    fake_sid = types.ModuleType("sid_character_engine")
+    fake_sid.make_avatar_frame_source = factory
+    monkeypatch.setitem(sys.modules, "sid_character_engine", fake_sid)
+    monkeypatch.setattr(vmod, "_AVATAR_SOURCE", None)
+    monkeypatch.delenv("AGENT_VOICE_AVATAR_SOURCE", raising=False)
+    track = vmod.make_avatar_track(card={"id": "demo-cafe", "name": "Demo"})
+    assert isinstance(track._source, _Src)
+    assert seen["genome"]["id"] == "demo-cafe"
+
+
+def test_sid_factory_env_form_binds_genome(monkeypatch):
+    """Env form 'sid_character_engine:make_avatar_frame_source' resolves to\n    the factory; genome must come from the CARD at call time."""
+    import sys, types
+    import agent_voice.video as vmod
+    seen = {}
+
+    def factory(genome):
+        seen["genome"] = genome
+        return _FakeAvatarSource()
+
+    fake_sid = types.ModuleType("sid_character_engine")
+    fake_sid.make_avatar_frame_source = factory
+    monkeypatch.setitem(sys.modules, "sid_character_engine", fake_sid)
+    monkeypatch.setattr(vmod, "_AVATAR_SOURCE", None)
+    monkeypatch.setenv("AGENT_VOICE_AVATAR_SOURCE",
+                       "sid_character_engine:make_avatar_frame_source")
+    track = vmod.make_avatar_track(card={"id": "demo-cafe"})
+    assert isinstance(track._source, _FakeAvatarSource)
+    assert seen["genome"]["id"] == "demo-cafe"
+    # No CARD/genome: honest blocker, never a guessed identity.
+    with pytest.raises(RuntimeError, match="avatar unavailable"):
+        vmod.make_avatar_track(card=None)

@@ -125,7 +125,16 @@ callable), registered via `register_avatar_source()` or
 `AGENT_VOICE_AVATAR_SOURCE="module:attribute"`. No source resolvable
 = exact blocker logged, audio-only; None/malformed frames render
 blank and bump `blank_frames`. The renderer itself is SID's, not
-built here.
+built here. SID wiring (sid-character-engine 947f9f5): when the env
+attr resolves to a factory such as `make_avatar_frame_source`, or no
+source is registered/env-set and `sid_character_engine` is importable,
+the genome is bound caller-side from the call's CARD
+(`genome_from_card`: explicit `avatar_genome`/`genome` mapping passes
+through; otherwise derived from card id/name/tagline/format with a
+non-empty `schema_version` placeholder token). Placeholder mode is a
+deterministic hash-coloured raster, never a claimed reconstruction;
+real rendering awaits SID's license decision. `sid_character_engine`
+is an optional live-host dependency (not yet in the shared venv).
 
 ## Configuration (environment)
 

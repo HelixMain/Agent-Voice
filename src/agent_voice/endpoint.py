@@ -409,7 +409,7 @@ class VoiceEndpoint:
             log.info(f"video test track attached for {sig.call_id[:8]}...")
         elif _vmode == "avatar" and _offer_has_video:
             try:
-                pc.addTrack(make_avatar_track())
+                pc.addTrack(make_avatar_track(card=self.card))
                 log.info(f"video avatar track attached for {sig.call_id[:8]}...")
             except Exception as e:
                 log.warning("avatar unavailable, continuing audio-only: %s", e)

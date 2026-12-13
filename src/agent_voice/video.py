@@ -172,29 +172,86 @@ def register_avatar_source(source) -> None:
     log.info("avatar frame source registered: %r", type(source).__name__)
 
 
-def _resolve_avatar_source():
+def genome_from_card(card) -> dict | None:
+    """Derive a SID genome mapping from the call's CARD (no second identity source).
+
+    A real genome document carried on the card (``avatar_genome`` /
+    ``genome`` mapping) passes through untouched. Otherwise a minimal
+    placeholder genome is derived from the card's own id (plus name/
+    tagline/format when present): SID's placeholder raster hashes the
+    genome mapping, and SID requires a non-empty ``schema_version`` -
+    the "1" default here is a binding token for that placeholder,
+    never a claim about SID's canonical genome schema. Returns None
+    when the card carries no usable id.
+    """
+    from collections.abc import Mapping as _Mapping
+    if not isinstance(card, dict) or not card:
+        return None
+    for key in ("avatar_genome", "genome"):
+        val = card.get(key)
+        if isinstance(val, _Mapping) and val:
+            return dict(val)
+    cid = None
+    for key in ("id", "organization_id", "organizationId"):
+        if isinstance(card.get(key), str) and card[key].strip():
+            cid = card[key].strip()
+            break
+    if not cid:
+        return None
+    genome: dict = {"id": cid}
+    sv = card.get("schema_version") or card.get("genome_schema_version")
+    genome["schema_version"] = sv.strip() if isinstance(sv, str) and sv.strip() else "1"
+    for key in ("name", "tagline", "format"):
+        if isinstance(card.get(key), str) and card[key].strip():
+            genome[key] = card[key].strip()
+    return genome
+
+
+def _bind_factory(factory, card):
+    """Bind a genome factory (e.g. SID make_avatar_frame_source) caller-side."""
+    genome = genome_from_card(card)
+    if genome is None:
+        raise RuntimeError(
+            "avatar unavailable: factory needs a genome but none is "
+            "derivable from the call's CARD/session context (no card id)")
+    return factory(genome)
+
+
+def _resolve_avatar_source(card=None):
     if _AVATAR_SOURCE is not None:
         return _AVATAR_SOURCE
     spec = os.environ.get("AGENT_VOICE_AVATAR_SOURCE", "").strip()
-    if not spec:
+    if spec:
+        if ":" not in spec:
+            raise RuntimeError(
+                f"avatar unavailable: AGENT_VOICE_AVATAR_SOURCE={spec!r} "
+                "is not in 'module.path:attribute' form")
+        mod_name, attr = spec.split(":", 1)
+        try:
+            import importlib
+            import inspect as _inspect
+            obj = getattr(importlib.import_module(mod_name), attr)
+            if _inspect.isclass(obj):
+                obj = obj()
+            elif _inspect.isfunction(obj):
+                # Factory (e.g. sid_character_engine:make_avatar_frame_source):
+                # genome is bound caller-side from the CARD, not from env.
+                obj = _bind_factory(obj, card)
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"avatar unavailable: cannot resolve "
+                               f"AGENT_VOICE_AVATAR_SOURCE={spec!r} ({e})") from e
+        return obj
+    # Default SID binding: factory from sid-character-engine when installed.
+    try:
+        from sid_character_engine import make_avatar_frame_source
+    except Exception as e:
         raise RuntimeError(
             "avatar unavailable: no source registered via "
-            "register_avatar_source() and AGENT_VOICE_AVATAR_SOURCE unset")
-    if ":" not in spec:
-        raise RuntimeError(
-            f"avatar unavailable: AGENT_VOICE_AVATAR_SOURCE={spec!r} "
-            "is not in 'module.path:attribute' form")
-    mod_name, attr = spec.split(":", 1)
-    try:
-        import importlib
-        import inspect as _inspect
-        obj = getattr(importlib.import_module(mod_name), attr)
-        if _inspect.isclass(obj):
-            obj = obj()
-    except Exception as e:
-        raise RuntimeError(f"avatar unavailable: cannot resolve "
-                           f"AGENT_VOICE_AVATAR_SOURCE={spec!r} ({e})") from e
-    return obj
+            "register_avatar_source(), AGENT_VOICE_AVATAR_SOURCE unset, and "
+            f"sid_character_engine not importable ({e})") from e
+    return _bind_factory(make_avatar_frame_source, card)
 
 
 def _source_frame(source, width: int, height: int, pts: int, fps: int):
@@ -243,9 +300,14 @@ class AvatarVideoTrack(VideoStreamTrack):
         return frame
 
 
-def make_avatar_track(width: int = 320, height: int = 240, fps: int = 15) -> AvatarVideoTrack:
-    """Build the avatar track or raise RuntimeError with the exact blocker."""
-    return AvatarVideoTrack(_resolve_avatar_source(), width=width, height=height, fps=fps)
+def make_avatar_track(width: int = 320, height: int = 240, fps: int = 15, *, card=None) -> AvatarVideoTrack:
+    """Build the avatar track or raise RuntimeError with the exact blocker.
+
+    ``card`` is the call's loaded CARD (same dict session_context
+    resolved identity from); used only to bind a genome when the
+    resolved source is a factory such as SID's make_avatar_frame_source.
+    """
+    return AvatarVideoTrack(_resolve_avatar_source(card), width=width, height=height, fps=fps)
 
 
 def make_camera_track(index: int = 0) -> CameraVideoTrack:
