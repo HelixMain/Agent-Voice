@@ -7,7 +7,21 @@ Honest capability model — never fake video:
   * ``AGENT_VOICE_VIDEO=camera`` real camera via cv2 when a device
     exists; when it does not, make_camera_track raises with the exact
     reason and the endpoint continues audio-only.
+  * ``AGENT_VOICE_VIDEO=avatar`` SID avatar as the remote video source
+    via the frame-source interface below; unavailable source = exact
+    blocker logged, audio-only continues (never faked).
   * anything else / unset        video off (default, unchanged calls).
+
+Avatar frame-source interface (smallest contract offered to SID,
+routed via Bino): a source is an object with
+``next_frame(width, height, pts, fps) -> numpy.ndarray`` returning an
+``(height, width, 3)`` uint8 RGB frame (a plain callable with the same
+signature also works). Register one in-process with
+``register_avatar_source(source)`` or point
+``AGENT_VOICE_AVATAR_SOURCE="module.path:attribute"`` at a source
+instance/callable/class (classes are instantiated no-arg). Returning
+None (or a malformed array) yields a blank frame and bumps the track's
+``blank_frames`` counter; agent-voice never invents avatar pixels.
 
 ``video_capability()`` reports what this host can actually do;
 ``probe_camera=True`` additionally opens device 0 to test it.
@@ -34,12 +48,14 @@ except ImportError:
 
 
 def video_mode() -> str:
-    """Parse AGENT_VOICE_VIDEO -> 'off' | 'test' | 'camera' (unknown -> off)."""
+    """Parse AGENT_VOICE_VIDEO -> 'off'|'test'|'camera'|'avatar' (unknown -> off)."""
     raw = os.environ.get("AGENT_VOICE_VIDEO", "").strip().lower()
     if raw in ("test", "pattern", "synthetic"):
         return "test"
     if raw == "camera":
         return "camera"
+    if raw == "avatar":
+        return "avatar"
     if raw in ("", "off", "0", "false", "no"):
         return "off"
     log.warning("unknown AGENT_VOICE_VIDEO=%r — video off", raw)
@@ -51,9 +67,19 @@ def _camera_cv2():
     return cv2
 
 
+def _avatar_capability() -> tuple[bool, str]:
+    try:
+        _resolve_avatar_source()
+        return True, "avatar source resolvable"
+    except Exception as e:
+        return False, str(e)
+
+
 def video_capability(probe_camera: bool = False) -> dict:
+    _av_ok, _av_detail = _avatar_capability()
     cap = {"video_stack": HAS_VIDEO_STACK, "test_source": HAS_VIDEO_STACK,
-           "camera": False, "camera_detail": "not probed"}
+           "camera": False, "camera_detail": "not probed",
+           "avatar": _av_ok, "avatar_detail": _av_detail}
     if not probe_camera:
         return cap
     try:
@@ -132,6 +158,94 @@ class CameraVideoTrack(VideoStreamTrack):
         frame.time_base = fractions.Fraction(1, self.fps)
         self._pts += 1
         return frame
+
+
+# ---------------------------------------------------------------------------
+# Avatar source (SID integration point; renderer lives outside agent-voice)
+_AVATAR_SOURCE = None
+
+
+def register_avatar_source(source) -> None:
+    """Register the SID avatar frame source for this process (see module docstring for the next_frame contract)."""
+    global _AVATAR_SOURCE
+    _AVATAR_SOURCE = source
+    log.info("avatar frame source registered: %r", type(source).__name__)
+
+
+def _resolve_avatar_source():
+    if _AVATAR_SOURCE is not None:
+        return _AVATAR_SOURCE
+    spec = os.environ.get("AGENT_VOICE_AVATAR_SOURCE", "").strip()
+    if not spec:
+        raise RuntimeError(
+            "avatar unavailable: no source registered via "
+            "register_avatar_source() and AGENT_VOICE_AVATAR_SOURCE unset")
+    if ":" not in spec:
+        raise RuntimeError(
+            f"avatar unavailable: AGENT_VOICE_AVATAR_SOURCE={spec!r} "
+            "is not in 'module.path:attribute' form")
+    mod_name, attr = spec.split(":", 1)
+    try:
+        import importlib
+        import inspect as _inspect
+        obj = getattr(importlib.import_module(mod_name), attr)
+        if _inspect.isclass(obj):
+            obj = obj()
+    except Exception as e:
+        raise RuntimeError(f"avatar unavailable: cannot resolve "
+                           f"AGENT_VOICE_AVATAR_SOURCE={spec!r} ({e})") from e
+    return obj
+
+
+def _source_frame(source, width: int, height: int, pts: int, fps: int):
+    """One RGB ndarray frame from a source object/callable, or None."""
+    fn = getattr(source, "next_frame", None) or source
+    return fn(width, height, pts, fps)
+
+
+class AvatarVideoTrack(VideoStreamTrack):
+    """aiortc track wrapping an external avatar frame source (SID)."""
+
+    kind = "video"
+
+    def __init__(self, source, width: int = 320, height: int = 240, fps: int = 15):
+        super().__init__()
+        self._source = source
+        self.width, self.height, self.fps = width, height, fps
+        self._pts = 0
+        self._start = None
+        self.blank_frames = 0
+
+    async def recv(self):
+        import numpy as np
+        if self._start is None:
+            self._start = time.time()
+        else:
+            wait = self._start + (self._pts / self.fps) - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+        arr = None
+        try:
+            raw = _source_frame(self._source, self.width, self.height, self._pts, self.fps)
+            cand = np.asarray(raw) if raw is not None else None
+            if cand is not None and cand.ndim == 3 and cand.shape[2] == 3:
+                arr = cand.astype(np.uint8, copy=False)
+        except Exception as e:
+            log.warning("avatar source frame failed at pts=%d: %s", self._pts, e)
+        if arr is None:
+            self.blank_frames += 1
+            arr = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+        frame = av.VideoFrame.from_ndarray(arr, format="rgb24").reformat(
+            format="yuv420p", width=self.width, height=self.height)
+        frame.pts = self._pts
+        frame.time_base = fractions.Fraction(1, self.fps)
+        self._pts += 1
+        return frame
+
+
+def make_avatar_track(width: int = 320, height: int = 240, fps: int = 15) -> AvatarVideoTrack:
+    """Build the avatar track or raise RuntimeError with the exact blocker."""
+    return AvatarVideoTrack(_resolve_avatar_source(), width=width, height=height, fps=fps)
 
 
 def make_camera_track(index: int = 0) -> CameraVideoTrack:

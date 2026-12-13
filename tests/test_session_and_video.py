@@ -62,7 +62,7 @@ def test_video_capability_shape():
     assert cap["video_stack"] is HAS_VIDEO_STACK
     assert cap["test_source"] is HAS_VIDEO_STACK
     probed = video_capability(probe_camera=True)
-    assert set(probed) == {"video_stack", "test_source", "camera", "camera_detail"}
+    assert set(probed) == {"video_stack", "test_source", "camera", "camera_detail", "avatar", "avatar_detail"}
     if not probed["camera"]:
         assert probed["camera_detail"]  # exact blocker text, never fake
 
@@ -191,3 +191,80 @@ def test_http_bridge_decision(monkeypatch):
     monkeypatch.setenv("AGENT_VOICE_HTTP_BRIDGE", "0.0.0.0")
     on, why = _http_bridge_decision("8787")
     assert on is False and why == "invalid"  # fail closed
+
+
+# --- Avatar integration point (SID via Bino) --------------------------------
+
+class _FakeAvatarSource:
+    """Minimal SID-side source: next_frame(w,h,pts,fps) -> RGB ndarray."""
+    def __init__(self):
+        self.calls = 0
+
+    def next_frame(self, width, height, pts, fps):
+        import numpy as np
+        self.calls += 1
+        arr = np.zeros((height, width, 3), dtype=np.uint8)
+        arr[:, :] = (10, 20, 30)
+        arr[pts % height, :] = (250, 250, 250)
+        return arr
+
+
+def test_avatar_mode_parsing(monkeypatch):
+    from agent_voice.video import video_mode
+    monkeypatch.setenv("AGENT_VOICE_VIDEO", "avatar")
+    assert video_mode() == "avatar"
+
+
+def test_make_avatar_track_without_source_is_honest_blocker(monkeypatch):
+    import agent_voice.video as vmod
+    from agent_voice.video import make_avatar_track
+    monkeypatch.setattr(vmod, "_AVATAR_SOURCE", None)
+    monkeypatch.delenv("AGENT_VOICE_AVATAR_SOURCE", raising=False)
+    with pytest.raises(RuntimeError, match="avatar unavailable"):
+        make_avatar_track()
+
+
+async def test_avatar_track_emits_source_frames(monkeypatch):
+    pytest.importorskip("av")
+    pytest.importorskip("aiortc")
+    from agent_voice.video import AvatarVideoTrack
+    src = _FakeAvatarSource()
+    track = AvatarVideoTrack(src)
+    f1 = await track.recv()
+    f2 = await track.recv()
+    assert src.calls == 2
+    assert f1.format.name == "yuv420p"
+    assert (f1.width, f1.height) == (320, 240)
+    assert f2.pts > f1.pts
+    assert track.blank_frames == 0
+
+
+async def test_avatar_track_blank_on_none_frame():
+    pytest.importorskip("aiortc")
+    from agent_voice.video import AvatarVideoTrack
+    track = AvatarVideoTrack(lambda w, h, pts, fps: None)
+    frame = await track.recv()  # never faked pixels: blank + counter
+    assert frame is not None and track.blank_frames == 1
+
+
+def test_avatar_source_env_resolution(monkeypatch):
+    import sys, types
+    import agent_voice.video as vmod
+    fake_mod = types.ModuleType("fake_avatar_mod")
+    fake_mod.SOURCE = _FakeAvatarSource()
+    monkeypatch.setitem(sys.modules, "fake_avatar_mod", fake_mod)
+    monkeypatch.setattr(vmod, "_AVATAR_SOURCE", None)
+    monkeypatch.setenv("AGENT_VOICE_AVATAR_SOURCE", "fake_avatar_mod:SOURCE")
+    track = vmod.make_avatar_track()
+    assert track._source is fake_mod.SOURCE
+    cap = vmod.video_capability()
+    assert cap["avatar"] is True
+
+
+def test_avatar_capability_honest_when_unconfigured(monkeypatch):
+    import agent_voice.video as vmod
+    monkeypatch.setattr(vmod, "_AVATAR_SOURCE", None)
+    monkeypatch.delenv("AGENT_VOICE_AVATAR_SOURCE", raising=False)
+    cap = vmod.video_capability()
+    assert cap["avatar"] is False
+    assert "avatar unavailable" in cap["avatar_detail"]

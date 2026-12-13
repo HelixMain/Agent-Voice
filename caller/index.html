@@ -19,6 +19,7 @@
 <div id="status">Tap to call</div>
 <button id="callBtn">📞 Call</button>
 <audio id="remoteAudio" autoplay playsinline></audio>
+<video id="remoteVideo" autoplay playsinline muted hidden style="max-width:100%;margin-top:1em;border-radius:0.5em"></video>
 
 <script type="importmap">
 { "imports": { "nostr-tools": "https://cdn.jsdelivr.net/npm/nostr-tools@2.10.4/+esm" } }
@@ -35,6 +36,7 @@ document.getElementById('bizName').textContent = bizName;
 const status = document.getElementById('status');
 const btn = document.getElementById('callBtn');
 const remoteAudio = document.getElementById('remoteAudio');
+const remoteVideo = document.getElementById('remoteVideo');
 const setStatus = t => { status.textContent = t; };
 
 if (!agentNpub) { setStatus('Missing ?npub= in URL'); btn.disabled = true; throw new Error('no npub'); }
@@ -85,7 +87,14 @@ btn.onclick = async () => {
     } catch (e) { console.warn('TURN creds fetch failed, STUN-only:', e); }
     setStatus('Creating peer connection…'); pc = new RTCPeerConnection({ iceServers });
     stream.getTracks().forEach(t => pc.addTrack(t, stream));
-    pc.ontrack = e => { remoteAudio.srcObject = e.streams[0]; };
+    pc.ontrack = e => {
+      if (e.track.kind === 'video') {
+        remoteVideo.srcObject = e.streams[0];
+        remoteVideo.hidden = false;
+      } else {
+        remoteAudio.srcObject = e.streams[0];
+      }
+    };
     pc.onicecandidate = e => {
       if (e.candidate) sendSignal('ice', { candidate: e.candidate.toJSON() }).catch(()=>{});
     };
@@ -133,6 +142,7 @@ async function hangup() {
 function cleanup() {
   sub?.close(); sub = null;
   pc?.close(); pc = null;
+  remoteVideo.srcObject = null; remoteVideo.hidden = true;
   btn.textContent = '📞 Call';
   btn.classList.remove('hangup');
   hungUp = false;

@@ -395,7 +395,8 @@ class VoiceEndpoint:
         # Optional video on the SAME call/identity (AGENT_VOICE_VIDEO).
         # Test source = real aiortc frames; camera = real device or an
         # honest audio-only continuation with the exact blocker logged.
-        from .video import make_camera_track, TestPatternVideoTrack, video_mode
+        from .video import (make_avatar_track, make_camera_track,
+                            TestPatternVideoTrack, video_mode)
         _vmode = video_mode()
         # aiortc: addTrack before setRemoteDescription only works when the
         # offer actually carries an m=video section; adding a video sender
@@ -406,6 +407,12 @@ class VoiceEndpoint:
         if _vmode == "test" and _offer_has_video:
             pc.addTrack(TestPatternVideoTrack())
             log.info(f"video test track attached for {sig.call_id[:8]}...")
+        elif _vmode == "avatar" and _offer_has_video:
+            try:
+                pc.addTrack(make_avatar_track())
+                log.info(f"video avatar track attached for {sig.call_id[:8]}...")
+            except Exception as e:
+                log.warning("avatar unavailable, continuing audio-only: %s", e)
         elif _vmode == "camera" and _offer_has_video:
             try:
                 pc.addTrack(make_camera_track())

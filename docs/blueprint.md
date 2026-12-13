@@ -62,6 +62,23 @@ owns the media endpoint, the pipeline, and the caller page.
 - Offerings with a null price are prompted as price NOT CONFIRMED; the
   prompt carries an absolute no-invented-price rule.
 
+## Layer 1 door: website QR -> WebRTC (standalone)
+
+`caller/index.html` is the whole browser door: a QR code (generated
+outside this repo) points at the page URL with `?npub=<agent npub>`
+(required), optional `?relay=` (comma-separated, default
+`wss://relay.damus.io`) and `?name=`. On load it mints an ephemeral
+keypair, and on tap gets the microphone, offers WebRTC (STUN, plus
+same-origin `/turn-creds` when served by the HTTP bridge), and
+signals offer/ICE/hangup as kind:1059 gift wraps carrying
+`{type, call_id, sdp?|candidate?|reason?}` JSON. No mesh and no SIP
+code in this layer. Known migration gap: the page still sends legacy
+one-layer wraps, accepted by the endpoint only inside the P0-1
+migration window (phase-out 2027-01-01); making the page speak proper
+NIP-17 seal/rumor, or extending that window, is a Bino decision.
+Remote media renders into `<audio id=remoteAudio>` and, when the
+endpoint sends a video track, `<video id=remoteVideo>`.
+
 ## Signalling sender routing (P0-1)
 
 Call routing trusts only the AUTHENTICATED inner sender from
@@ -100,6 +117,16 @@ exact blocker and continues audio-only (video is never faked; the
 default is off). `agent_voice/video.py` reports honest capability via
 `video_capability()`.
 
+Avatar presentation (SID, routed via Bino): `AGENT_VOICE_VIDEO=avatar`
+attaches an `AvatarVideoTrack` fed by an external frame source with
+the smallest contract `next_frame(width, height, pts, fps) ->
+(height, width, 3) uint8 RGB ndarray` (object method or plain
+callable), registered via `register_avatar_source()` or
+`AGENT_VOICE_AVATAR_SOURCE="module:attribute"`. No source resolvable
+= exact blocker logged, audio-only; None/malformed frames render
+blank and bump `blank_frames`. The renderer itself is SID's, not
+built here.
+
 ## Configuration (environment)
 
 Core: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`, `AGENT_VOICE_RELAYS`,
@@ -113,7 +140,7 @@ Voice: `AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`,
 `AGENT_VOICE_BARGE_IN`, `AGENT_VOICE_GREETING`, `AGENT_VOICE_TTS`,
 `AGENT_VOICE_TTS_VOICE`, `AGENT_VOICE_PIPER_VOICE`,
 `AGENT_VOICE_PRONUNCIATION`, `AGENT_VOICE_VIDEO` (`off`|`test`|`camera`),
-`AGENT_VOICE_REQUIRE_ACTING_HASH`, `AGENT_VOICE_VERIFY_BINDING`.
+`AGENT_VOICE_REQUIRE_ACTING_HASH`, `AGENT_VOICE_VERIFY_BINDING`. `AGENT_VOICE_ALLOW_LEGACY_ONELAYER`, `AGENT_VOICE_AVATAR_SOURCE`.
 LLM (OpenAI-compatible): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`
 (`DEEPSEEK_API_KEY` also accepted for the deepseek backend).
 
