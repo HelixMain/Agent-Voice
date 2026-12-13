@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import time
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,42 @@ except ImportError:
 
 KIND_GIFT_WRAP = 1059
 KIND_AUTH = 22242
+
+# ICE servers for outbound peer connections. AGENT_VOICE_ICE_SERVERS
+# (comma-separated URLs) overrides the default; "none" disables the
+# env list. The local TURN-creds lookup (127.0.0.1:8788) is always tried
+# first and its authenticated TURN server prepended when available.
+DEFAULT_ICE_SERVERS = ["stun:stun.l.google.com:19302"]
+ICE_SERVERS_ENV = "AGENT_VOICE_ICE_SERVERS"
+
+
+def _local_turn_server():
+    """Authenticated TURN server from the host-local creds service, if any."""
+    from aiortc import RTCIceServer
+    import urllib.request as _ur, json as _json
+    try:
+        with _ur.urlopen("http://127.0.0.1:8788/turn-creds", timeout=2) as _r:
+            _d = _json.loads(_r.read())
+        return RTCIceServer(urls=_d["urls"], username=_d["username"],
+                            credential=_d["credential"])
+    except Exception:
+        return None
+
+
+def _ice_servers() -> list:
+    """ICE server list for a new peer connection: local TURN (if the
+    creds service answers) plus AGENT_VOICE_ICE_SERVERS, defaulting to
+    DEFAULT_ICE_SERVERS (a public STUN) when the env var is unset."""
+    from aiortc import RTCIceServer
+    servers = []
+    turn = _local_turn_server()
+    if turn is not None:
+        servers.append(turn)
+    raw = os.environ.get(ICE_SERVERS_ENV)
+    urls = DEFAULT_ICE_SERVERS if raw is None else \
+        [u.strip() for u in raw.split(",") if u.strip() and u.strip().lower() != "none"]
+    servers.extend(RTCIceServer(urls=u) for u in urls)
+    return servers
 
 
 def _nip42_event(challenge: str, relay_url: str, seckey: bytes) -> dict:
@@ -205,18 +242,8 @@ class VoiceEndpoint:
         self.sessions[sig.call_id] = session
         self._call_started[sig.call_id] = time.time()
 
-        from aiortc import RTCConfiguration, RTCIceServer
-        import urllib.request as _ur, json as _json
-        def _turn_servers():
-            try:
-                with _ur.urlopen("http://127.0.0.1:8788/turn-creds", timeout=2) as _r:
-                    _d = _json.loads(_r.read())
-                return [RTCIceServer(urls=_d["urls"], username=_d["username"], credential=_d["credential"])]
-            except Exception:
-                return []
-        ice_cfg = RTCConfiguration(iceServers=[
-            *_turn_servers(),
-        ])
+        from aiortc import RTCConfiguration
+        ice_cfg = RTCConfiguration(iceServers=_ice_servers())
         pc = RTCPeerConnection(configuration=ice_cfg)
         self.peer_connections[sig.call_id] = pc
 

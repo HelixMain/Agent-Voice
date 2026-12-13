@@ -64,7 +64,10 @@ owns the media endpoint, the pipeline, and the caller page.
 
 ## Configuration (environment)
 
-Core: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`, `AGENT_VOICE_RELAYS`
+Core: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`, `AGENT_VOICE_RELAYS`,
+`AGENT_VOICE_ICE_SERVERS` (comma-separated ICE URLs; default
+`stun:stun.l.google.com:19302`; the host-local TURN-creds server at
+127.0.0.1:8788, when present, is prepended)
 (default `wss://omokoda.duckdns.org:3443`), `AGENT_VOICE_CARD`,
 `AGENT_VOICE_BACKEND` (`deepseek` or `echo`), `AGENT_VOICE_HTTP_PORT`.
 Voice: `AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`,

@@ -80,7 +80,8 @@ python3 -m agent_voice
 Key environment variables: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`,
 `AGENT_VOICE_RELAYS`, `AGENT_VOICE_CARD`, `AGENT_VOICE_BACKEND`
 (`deepseek` or `echo`), `AGENT_VOICE_HTTP_PORT`,
-`AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`. Full list in
+`AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`,
+`AGENT_VOICE_ICE_SERVERS` (default `stun:stun.l.google.com:19302`). Full list in
 [docs/blueprint.md](docs/blueprint.md#configuration-environment).
 
 ## Tests

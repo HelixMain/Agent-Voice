@@ -17,6 +17,7 @@ import io
 import logging
 import os
 import time
+from pathlib import Path
 
 from .pronunciation import normalize
 
@@ -30,6 +31,18 @@ except ImportError:  # pragma: no cover
 
 OUT_RATE = 48000
 DEFAULT_PIPER_VOICE = "/opt/agent-voice/voices/en_US-lessac-medium.onnx"
+# Repo-bundled fallback voice (voices/ at the repo root), used when the
+# live-host /opt copy is absent so a fresh checkout can still speak.
+_BUNDLED_PIPER_VOICE = Path(__file__).resolve().parents[2] / "voices" / "en_US-lessac-medium.onnx"
+
+
+def _resolve_piper_voice() -> str:
+    env = os.environ.get("AGENT_VOICE_PIPER_VOICE", "").strip()
+    if env:
+        return env
+    if os.path.exists(DEFAULT_PIPER_VOICE):
+        return DEFAULT_PIPER_VOICE
+    return str(_BUNDLED_PIPER_VOICE)
 
 # PiperVoice.load() reads a 63 MB ONNX graph. Do it once per process, not once
 # per call — _answer_offer builds a fresh VoicePipeline for every call.
@@ -154,7 +167,7 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
     """
     prefer = (prefer if prefer is not None
               else os.environ.get("AGENT_VOICE_TTS", "auto")).lower()
-    model = os.environ.get("AGENT_VOICE_PIPER_VOICE", DEFAULT_PIPER_VOICE)
+    model = _resolve_piper_voice()
     edge_voice = (tts_voice
                   or os.environ.get("AGENT_VOICE_TTS_VOICE", "en-US-AriaNeural"))
 
