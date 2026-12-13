@@ -178,7 +178,7 @@ class VoiceEndpoint:
                  seckey: bytes | None = None,
                  card: dict | None = None, agent_backend: str = "deepseek",
                  agent_system: str | None = None,
-                 card_memory=None):
+                 card_memory=None, session_context=None):
         if not HAS_SIGNALING:
             raise RuntimeError("agent-phone + minipae are required")
         if not HAS_AIORTC:
@@ -191,6 +191,13 @@ class VoiceEndpoint:
         self.agent_system = agent_system
         # Per-card memory (mem/card/<id>/*). Optional; None disables it.
         self.card_memory = card_memory
+        self.session_context = session_context
+        if self.card_memory is None and session_context is not None \
+                and getattr(session_context, "card_id", ""):
+            # Standalone endpoint use: derive the same per-card memory the
+            # session context resolved at startup.
+            from .card_memory import CardMemory
+            self.card_memory = CardMemory(session_context.card_id)
         self._call_started: dict[str, float] = {}
         self.sessions: dict[str, CallSession] = {}
         self.peer_connections: dict[str, RTCPeerConnection] = {}
@@ -237,6 +244,11 @@ class VoiceEndpoint:
 
     async def _answer_offer(self, sig, caller_pubkey: bytes) -> None:
         """Set up WebRTC, create answer, publish via Nostr."""
+        if sig.call_id in self.peer_connections:
+            # Relay redelivery after a reconnect (subscription `since`
+            # window) must not spawn a second pc/answer for the same call.
+            log.warning(f"duplicate offer for call {sig.call_id[:8]}... ignored")
+            return
         session = CallSession(self.identity)
         session.on_signal(sig, caller_pubkey)
         self.sessions[sig.call_id] = session
@@ -292,8 +304,35 @@ class VoiceEndpoint:
                 agent_backend=self.agent_backend,
                 card=card, agent_system=self.agent_system)
             log.info(f"voice pipeline attached for {sig.call_id[:8]}...")
+            if self.session_context is not None:
+                log.info("session context at call start: %s",
+                         self.session_context.as_log_line(len(memory)))
         except ImportError as e:
             log.warning(f"pipeline unavailable: {e}")
+
+        # Optional video on the SAME call/identity (AGENT_VOICE_VIDEO).
+        # Test source = real aiortc frames; camera = real device or an
+        # honest audio-only continuation with the exact blocker logged.
+        from .video import make_camera_track, TestPatternVideoTrack, video_mode
+        _vmode = video_mode()
+        # aiortc: addTrack before setRemoteDescription only works when the
+        # offer actually carries an m=video section; adding a video sender
+        # for an audio-only offer crashes setLocalDescription(answer) with
+        # ValueError("None is not in list") (verified live). Negotiate,
+        # never force: no m=video in offer -> stay audio-only.
+        _offer_has_video = "m=video" in (sig.sdp or "")
+        if _vmode == "test" and _offer_has_video:
+            pc.addTrack(TestPatternVideoTrack())
+            log.info(f"video test track attached for {sig.call_id[:8]}...")
+        elif _vmode == "camera" and _offer_has_video:
+            try:
+                pc.addTrack(make_camera_track())
+                log.info(f"video camera track attached for {sig.call_id[:8]}...")
+            except Exception as e:
+                log.warning("video unavailable, continuing audio-only: %s", e)
+        elif _vmode != "off":
+            log.info("video=%s requested but offer has no m=video — "
+                     "continuing audio-only", _vmode)
 
         _greeted = {"done": False}
 

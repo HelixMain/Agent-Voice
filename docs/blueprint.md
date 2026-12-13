@@ -62,6 +62,30 @@ owns the media endpoint, the pipeline, and the caller page.
 - Offerings with a null price are prompted as price NOT CONFIRMED; the
   prompt carries an absolute no-invented-price rule.
 
+## Session context and video (round 3)
+
+At startup the endpoint resolves a shared session context from the
+loaded card: `card_id`, compiler-provided `acting_hash` (carried
+through unchanged, never recomputed; presence is the default check,
+with optional kind:0 binding verification), and the minipae memory
+namespace `mem/card/<card_id>/` via NipaeClient list/set. Minipae's
+newer ScopedClient / `mem/oneagent/*` surface was not present in
+`business/.venv` when this was adopted, so oneagent slugs are not
+hand-built; revisit once the venv syncs that surface. Each call
+logs that context, merges a fresh memory read-back from the namespace
+into the prompt card (memory is data, never instructions), and writes
+the bounded learnings ring back on hangup. `session_context.py` is the
+assumed interface for the parallel OMO contract; hardening is opt-in
+via `AGENT_VOICE_REQUIRE_ACTING_HASH=1` (refuse to start without a hash)
+and `AGENT_VOICE_VERIFY_BINDING=1` (kind:0 binding check at startup).
+
+Video is optional on the same call/identity via `AGENT_VOICE_VIDEO`:
+`test` attaches a real aiortc test-pattern VideoStreamTrack, `camera`
+attaches a real cv2 camera when a device exists and otherwise logs the
+exact blocker and continues audio-only (video is never faked; the
+default is off). `agent_voice/video.py` reports honest capability via
+`video_capability()`.
+
 ## Configuration (environment)
 
 Core: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`, `AGENT_VOICE_RELAYS`,
@@ -74,7 +98,8 @@ Voice: `AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`,
 `AGENT_VOICE_MOONSHINE_ARCH`, `AGENT_VOICE_SILENCE_RMS`,
 `AGENT_VOICE_BARGE_IN`, `AGENT_VOICE_GREETING`, `AGENT_VOICE_TTS`,
 `AGENT_VOICE_TTS_VOICE`, `AGENT_VOICE_PIPER_VOICE`,
-`AGENT_VOICE_PRONUNCIATION`.
+`AGENT_VOICE_PRONUNCIATION`, `AGENT_VOICE_VIDEO` (`off`|`test`|`camera`),
+`AGENT_VOICE_REQUIRE_ACTING_HASH`, `AGENT_VOICE_VERIFY_BINDING`.
 LLM (OpenAI-compatible): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`
 (`DEEPSEEK_API_KEY` also accepted for the deepseek backend).
 

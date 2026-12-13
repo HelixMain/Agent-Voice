@@ -247,17 +247,50 @@ async def _main() -> int:
 
     backend = os.environ.get("AGENT_VOICE_BACKEND", "deepseek")
 
-    # Per-card memory: bind this card to its own mem/card/<id>/ namespace so
-    # calls accumulate context. Optional — an unset/unreachable substrate just
-    # means the agent has no memory, never a failure to answer.
+    # Shared session context (round-3 blueprint): verified CARD
+    # acting_hash + resolved minipae memory namespace, loaded once at
+    # startup and logged again at every call start by the endpoint.
+    # Memory read-back itself stays per-call (fresh load in endpoint).
+    session_context = None
     card_memory = None
     if card:
-        from .card_memory import CardMemory, card_id_for
-        cid = card_id_for(card)
-        if cid:
-            card_memory = CardMemory(cid)
-            log.info("card memory namespace: mem/card/%s/ (ready=%s)",
-                     cid, card_memory.available())
+        from .session_context import resolve_session_context
+        session_context = resolve_session_context(
+            card, npub=identity.npub, pubkey_hex=identity.pubkey_hex)
+        log.info("session context: %s", session_context.as_log_line())
+        _require_hash = os.environ.get(
+            "AGENT_VOICE_REQUIRE_ACTING_HASH", "").strip().lower() in ("1", "true", "yes")
+        if not session_context.policy_ok(_require_hash):
+            print("AGENT_VOICE_REQUIRE_ACTING_HASH=1 but the loaded card "
+                  "carries no acting_hash — refusing to ground calls", file=sys.stderr)
+            return 2
+        if not session_context.acting_hash_present:
+            log.warning("card carries no acting_hash — identity unverified "
+                        "(set AGENT_VOICE_REQUIRE_ACTING_HASH=1 to refuse)")
+        elif os.environ.get("AGENT_VOICE_VERIFY_BINDING", "").strip().lower() in ("1", "true", "yes"):
+            # Optional kind:0 binding check against the relays (best-effort
+            # unless acting_hash is also required).
+            try:
+                from .card_binding import verify_binding
+                _verified = await asyncio.wait_for(
+                    verify_binding(identity.pubkey_hex,
+                                   session_context.acting_hash, relays), timeout=20)
+                log.info("acting_hash binding verification: %s", _verified)
+                if not _verified and _require_hash:
+                    print("acting_hash binding not verified on any relay — refusing", file=sys.stderr)
+                    return 2
+            except Exception as e:
+                log.warning("acting_hash binding verification skipped: %s", e)
+                if _require_hash:
+                    return 2
+        # Per-card memory on the context namespace. Optional — an
+        # unset/unreachable substrate just means no memory, never a
+        # failure to answer.
+        from .card_memory import CardMemory
+        if session_context.card_id:
+            card_memory = CardMemory(session_context.card_id)
+            log.info("card memory namespace: %s (ready=%s)",
+                     session_context.memory_namespace, card_memory.available())
         else:
             log.warning("card has no id/organization_id — per-card memory disabled")
 
@@ -278,7 +311,7 @@ async def _main() -> int:
 
     ep = VoiceEndpoint(identity, relays, seckey=identity.seckey,
                        card=card, agent_backend=backend,
-                       card_memory=card_memory)
+                       card_memory=card_memory, session_context=session_context)
 
     http_port_env = os.environ.get("AGENT_VOICE_HTTP_PORT", "").strip()
     tasks = []
