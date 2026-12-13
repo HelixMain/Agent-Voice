@@ -174,3 +174,20 @@ async def test_duplicate_offer_for_same_call_is_ignored(monkeypatch):
     assert ep.peer_connections[sig.call_id] is first_pc
     await first_pc.close()
     await ep._close_call(sig.call_id)
+
+
+def test_http_bridge_decision(monkeypatch):
+    """Provisioned AGENT_VOICE_HTTP_BRIDGE contract: loopback|off, invalid
+    fails closed; unset keeps legacy AGENT_VOICE_HTTP_PORT behaviour."""
+    from agent_voice.__main__ import _http_bridge_decision
+    monkeypatch.delenv("AGENT_VOICE_HTTP_BRIDGE", raising=False)
+    assert _http_bridge_decision("8787")[0] is True   # legacy: port governs
+    assert _http_bridge_decision("")[0] is False
+    monkeypatch.setenv("AGENT_VOICE_HTTP_BRIDGE", "off")
+    assert _http_bridge_decision("8787") == (False, "AGENT_VOICE_HTTP_BRIDGE=off")
+    monkeypatch.setenv("AGENT_VOICE_HTTP_BRIDGE", "loopback")
+    assert _http_bridge_decision("8787")[0] is True
+    assert _http_bridge_decision("")[0] is False  # loopback needs a port
+    monkeypatch.setenv("AGENT_VOICE_HTTP_BRIDGE", "0.0.0.0")
+    on, why = _http_bridge_decision("8787")
+    assert on is False and why == "invalid"  # fail closed

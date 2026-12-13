@@ -10,6 +10,15 @@ Config (env):
                          are read into the same acting-layer card used to ground
                          the voice prompt.
     AGENT_VOICE_BACKEND  "deepseek" (provider resolved from LLM_* env) or "echo"
+    AGENT_VOICE_HTTP_PORT  optional HTTP bridge port (loopback bind only)
+    AGENT_VOICE_HTTP_BRIDGE  `loopback` | `off`; unset = legacy (port governs);
+                         invalid value fails closed (refuses to start)
+
+Minipae memory env is read by minipae's NipaeClient via card_memory, not by
+agent-voice directly: NIPAE_NSEC (hex or nsec1), NIPAE_OWNER (pubkey hex,
+npub1 also accepted), NIPAE_RELAYS (comma-separated). NIPAE_NAMESPACE is
+NOT read: the memory namespace derives from the card id
+(mem/card/<card_id>/, see session_context.py).
 
 LLM provider: LLM_BASE_URL / LLM_API_KEY / LLM_MODEL — see pipeline.py.
 """
@@ -26,6 +35,30 @@ from pathlib import Path
 log = logging.getLogger("agent_voice")
 
 DEFAULT_RELAY = "wss://omokoda.duckdns.org:3443"
+
+
+def _http_bridge_decision(port_env: str) -> tuple[bool, str]:
+    """Decide the HTTP bridge from AGENT_VOICE_HTTP_PORT + AGENT_VOICE_HTTP_BRIDGE.
+
+    Provisioned contract (Helixmain/OMO): AGENT_VOICE_HTTP_BRIDGE is
+    `loopback` or `off`; an invalid value fails closed (returns
+    (False, 'invalid')) and _main refuses to start. `off` disables the
+    bridge even when a port is set. Unset keeps legacy behaviour: the
+    bridge runs iff AGENT_VOICE_HTTP_PORT is set (it only ever binds
+    127.0.0.1, see http_server.start_http_server). Returns (enabled, why).
+    """
+    mode = os.environ.get("AGENT_VOICE_HTTP_BRIDGE", "").strip().lower()
+    if mode == "":
+        if port_env:
+            return (True, "legacy: AGENT_VOICE_HTTP_PORT governs")
+        return (False, "no AGENT_VOICE_HTTP_PORT")
+    if mode == "off":
+        return (False, "AGENT_VOICE_HTTP_BRIDGE=off")
+    if mode == "loopback":
+        if port_env:
+            return (True, "loopback bridge via AGENT_VOICE_HTTP_PORT")
+        return (False, "loopback requested but no AGENT_VOICE_HTTP_PORT")
+    return (False, "invalid")
 
 
 def _load_or_create_seckey(state_dir: Path) -> bytes:
@@ -314,8 +347,15 @@ async def _main() -> int:
                        card_memory=card_memory, session_context=session_context)
 
     http_port_env = os.environ.get("AGENT_VOICE_HTTP_PORT", "").strip()
+    _bridge_on, _bridge_why = _http_bridge_decision(http_port_env)
+    if _bridge_why == "invalid":
+        print(f"invalid AGENT_VOICE_HTTP_BRIDGE={os.environ.get('AGENT_VOICE_HTTP_BRIDGE')!r} "
+              "(expected 'loopback' or 'off') - refusing to start (fail closed)", file=sys.stderr)
+        return 2
+    if os.environ.get("AGENT_VOICE_HTTP_BRIDGE", "").strip() and not _bridge_on:
+        log.info("HTTP bridge off: %s", _bridge_why)
     tasks = []
-    if http_port_env:
+    if _bridge_on:
         try:
             http_port = int(http_port_env)
             from .http_server import start_http_server
