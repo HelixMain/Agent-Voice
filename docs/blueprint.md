@@ -62,6 +62,20 @@ owns the media endpoint, the pipeline, and the caller page.
 - Offerings with a null price are prompted as price NOT CONFIRMED; the
   prompt carries an absolute no-invented-price rule.
 
+## Signalling sender routing (P0-1)
+
+Call routing trusts only the AUTHENTICATED inner sender from
+agent-phone's `parse_signal_verified` (kind:13 seal signer for proper
+NIP-17, rumor author cross-checked inside agent-phone), never the
+outer kind:1059 wrap `pubkey` (a throwaway key on 3-layer wraps). An
+OFFER binds `call_id -> verified sender`; ICE/HANGUP must match that
+sender or are dropped, as are signals for unknown calls. If the
+verified parser is unavailable, events are dropped fail-closed.
+Legacy one-layer (`legacy-direct`) wraps are accepted only during
+migration, gated by `AGENT_VOICE_ALLOW_LEGACY_ONELAYER` (`0` or any
+invalid value rejects); the unset default flips to reject at the
+2027-01-01 phase-out.
+
 ## Session context and video (round 3)
 
 At startup the endpoint resolves a shared session context from the
@@ -93,7 +107,7 @@ Core: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`, `AGENT_VOICE_RELAYS`,
 `stun:stun.l.google.com:19302`; the host-local TURN-creds server at
 127.0.0.1:8788, when present, is prepended)
 (default `wss://omokoda.duckdns.org:3443`), `AGENT_VOICE_CARD`,
-`AGENT_VOICE_BACKEND` (`deepseek` or `echo`), `AGENT_VOICE_HTTP_PORT`, `AGENT_VOICE_HTTP_BRIDGE` (`loopback`|`off`, invalid fails closed).
+`AGENT_VOICE_BACKEND` (`deepseek` or `echo`), `AGENT_VOICE_HTTP_PORT`, `AGENT_VOICE_HTTP_BRIDGE` (`loopback`|`off`, invalid fails closed). `AGENT_VOICE_ALLOW_LEGACY_ONELAYER` (legacy 1-layer signalling; rejects at 2027-01-01 phase-out).
 Voice: `AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`,
 `AGENT_VOICE_MOONSHINE_ARCH`, `AGENT_VOICE_SILENCE_RMS`,
 `AGENT_VOICE_BARGE_IN`, `AGENT_VOICE_GREETING`, `AGENT_VOICE_TTS`,

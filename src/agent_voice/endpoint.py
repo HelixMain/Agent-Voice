@@ -28,6 +28,20 @@ except ImportError:
     log.warning("agent-phone/minipae not installed; signaling disabled")
 
 try:
+    # P0-1: authenticated-sender parser. VerifiedSignal carries the seal
+    # signer (nip17-seal) or direct wrap signer (legacy-direct) - never
+    # the throwaway outer wrap key of a 3-layer gift wrap. If this API is
+    # unavailable we fail closed in _handle_event (never guess caller
+    # from event["pubkey"]).
+    from agent_phone import parse_signal_verified
+    HAS_VERIFIED_PARSER = True
+except ImportError:
+    parse_signal_verified = None  # type: ignore[assignment]
+    HAS_VERIFIED_PARSER = False
+    log.warning("agent-phone parse_signal_verified unavailable; "
+                "signalling will fail closed (no sender routing)")
+
+try:
     from aiortc import RTCPeerConnection, RTCSessionDescription
     HAS_AIORTC = True
 except ImportError:
@@ -36,6 +50,24 @@ except ImportError:
 
 KIND_GIFT_WRAP = 1059
 KIND_AUTH = 22242
+
+# Legacy one-layer ("legacy-direct") gift wraps: accepted during migration
+# only. AGENT_VOICE_ALLOW_LEGACY_ONELAYER=0/false/no (or any invalid value,
+# fail closed) rejects them; =1/true/yes accepts explicitly; unset accepts
+# with a loud warning until the phase-out date, after which unset rejects.
+LEGACY_ONELAYER_PHASEOUT = "2027-01-01"
+
+
+def _legacy_onelayer_authorized() -> bool:
+    import datetime as _dt
+    raw = os.environ.get("AGENT_VOICE_ALLOW_LEGACY_ONELAYER", "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    if raw == "":
+        return _dt.date.today().isoformat() < LEGACY_ONELAYER_PHASEOUT
+    return False  # invalid value: fail closed
 
 # ICE servers for outbound peer connections. AGENT_VOICE_ICE_SERVERS
 # (comma-separated URLs) overrides the default; "none" disables the
@@ -198,6 +230,9 @@ class VoiceEndpoint:
             # session context resolved at startup.
             from .card_memory import CardMemory
             self.card_memory = CardMemory(session_context.card_id)
+        # call_id -> authenticated sender pubkey hex (inner seal signer).
+        # Set on a verified OFFER; ICE/HANGUP must match it (P0-1).
+        self.callers: dict[str, str] = {}
         self._call_started: dict[str, float] = {}
         self.sessions: dict[str, CallSession] = {}
         self.peer_connections: dict[str, RTCPeerConnection] = {}
@@ -224,15 +259,62 @@ class VoiceEndpoint:
                 log.warning(f"publish to {relay} failed: {e}")
 
     async def _handle_event(self, event: dict) -> None:
-        """Decrypt one gift-wrap and dispatch by signal type."""
+        """Decrypt one gift-wrap and dispatch by signal type.
+
+        Routing is by the AUTHENTICATED inner sender (audit P0-1):
+        parse_signal_verified returns the kind:13 seal signer for proper
+        NIP-17 (layer "nip17-seal", rumor author cross-checked against
+        the seal inside agent-phone) or the direct signer for legacy
+        one-layer wraps. The outer kind:1059 event["pubkey"] is a
+        throwaway key on 3-layer wraps and is NEVER used as the caller.
+        OFFER binds call_id -> verified sender; ICE/HANGUP must present
+        the same verified sender or they are dropped. With no verified
+        parser available, fail closed: drop every event.
+        """
+        if not HAS_VERIFIED_PARSER or parse_signal_verified is None:
+            log.warning("dropping event fail-closed: parse_signal_verified "
+                        "unavailable (agent-phone too old for P0-1 routing)")
+            return
         try:
-            sig = parse_signal(event, self.identity)
+            verified = parse_signal_verified(event, self.identity)
         except ValueError as e:
             log.warning(f"ignoring untrusted event: {e}")
             return
+        sig = verified.signal
+        sender_hex = getattr(verified, "sender_pubkey_hex", "") or verified.sender_pubkey.hex()
+        layer = getattr(verified, "layer", "")
 
-        caller_pubkey = bytes.fromhex(event["pubkey"])
-        log.info(f"signal {sig.type.value} for call {sig.call_id[:8]}...")
+        if layer == "legacy-direct":
+            if not _legacy_onelayer_authorized():
+                log.warning(f"legacy one-layer signal for call {sig.call_id[:8]}... "
+                            f"rejected (migration authorization off / phase-out "
+                            f"{LEGACY_ONELAYER_PHASEOUT}); dropping")
+                return
+            log.warning(f"legacy one-layer signal accepted for call {sig.call_id[:8]}... "
+                        f"(migration window, phase-out {LEGACY_ONELAYER_PHASEOUT}; "
+                        f"set AGENT_VOICE_ALLOW_LEGACY_ONELAYER=0 to reject)")
+
+        if sig.type is SignalType.OFFER:
+            bound = self.callers.get(sig.call_id)
+            if bound is not None and bound != sender_hex:
+                log.warning(f"offer for call {sig.call_id[:8]}... from wrong sender "
+                            f"{sender_hex[:8]}... (bound caller {bound[:8]}...); dropping")
+                return
+            self.callers[sig.call_id] = sender_hex
+        else:
+            bound = self.callers.get(sig.call_id)
+            if bound is None:
+                log.warning(f"{sig.type.value} for call {sig.call_id[:8]}... with no "
+                            f"verified offer binding; dropping (fail closed)")
+                return
+            if bound != sender_hex:
+                log.warning(f"{sig.type.value} for call {sig.call_id[:8]}... from wrong "
+                            f"sender {sender_hex[:8]}... (bound caller {bound[:8]}...); dropping")
+                return
+
+        caller_pubkey = verified.sender_pubkey
+        log.info(f"signal {sig.type.value} for call {sig.call_id[:8]}... "
+                 f"from verified sender {sender_hex[:12]}... (layer={layer})")
 
         if sig.type is SignalType.OFFER:
             await self._answer_offer(sig, caller_pubkey)
@@ -436,6 +518,7 @@ class VoiceEndpoint:
         if pc:
             await pc.close()
         self.sessions.pop(call_id, None)
+        self.callers.pop(call_id, None)
         started = self._call_started.pop(call_id, None)
         log.info(f"call {call_id[:8]}... closed")
         # Write one bounded learning so this card's agent accumulates call
