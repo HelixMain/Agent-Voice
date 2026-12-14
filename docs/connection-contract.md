@@ -15,6 +15,9 @@ and are never recorded here or in this repo.
 ## Transport (Nostr signalling)
 
 - `AGENT_VOICE_RELAYS` — comma-separated signalling relay URLs
+- `AGENT_VOICE_SESSION_GRACE_SECONDS` — how long a dropped peer's session
+  is held for a reconnect (default `120`; `0` or any invalid value
+  disables recovery, fail closed)
 - `AGENT_VOICE_ALLOW_LEGACY_ONELAYER` — legacy one-layer wrap gate:
   `0`/invalid rejects immediately; unset is migration-default accept
   until the phase-out date below, then rejects; explicit `1` remains an
@@ -29,6 +32,21 @@ Health: `GET /health` on the bridge port returns
 `{status, card_id, backend}`. Also present: `GET /prompt`,
 `POST /chat` (see `http_server.py`). No health route exists when the
 bridge is off; liveness is then the process itself.
+
+## Session recovery (caller <-> endpoint)
+
+A call is bound to a session, not to one peer connection:
+
+- the answer carries `reason: "session:<session_id>"`
+- a reconnect sends a fresh offer (new call id) with
+  `reason: "resume:<session_id>"` from the same key; the endpoint
+  continues that session (same id, same conversation, no new greeting)
+- any doubt fails closed to a brand-new session: unknown id, different
+  sender, expired grace window, or recovery disabled
+- an explicit hangup ends the session immediately, no grace window
+- the caller page keeps the microphone and retries up to 3 times
+
+Session-management proposal for OpenBot: `docs/session-management-contract.md`.
 
 ## Caller page (Layer 1 door)
 
