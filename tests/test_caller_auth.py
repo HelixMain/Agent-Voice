@@ -143,8 +143,9 @@ def test_binding_state_distinguishes_absent_mismatch_and_verified(monkeypatch):
 
     state = {"events": []}
     assert asyncio.run(cb.binding_state(idt.pubkey_hex, HASH, ["wss://r"])) == "absent"
+    # pre-contract carrier only: readable but weaker than a canonical record
     state["events"] = [ev({"agent_voice_binding": {"acting_hash": HASH}})]
-    assert asyncio.run(cb.binding_state(idt.pubkey_hex, HASH, ["wss://r"])) == "verified"
+    assert asyncio.run(cb.binding_state(idt.pubkey_hex, HASH, ["wss://r"])) == "legacy"
     assert asyncio.run(cb.verify_binding(idt.pubkey_hex, HASH, ["wss://r"])) is True
     state["events"] = [ev({"agent_voice_binding": {"acting_hash": "b" * 64}})]
     assert asyncio.run(cb.binding_state(idt.pubkey_hex, HASH, ["wss://r"])) == "mismatch"
@@ -374,3 +375,65 @@ def _build_hangup_helper():
 
 def build_hangup_for(sender, callee, call_id):
     return _build_hangup_helper()(sender, _pub(callee), call_id, "bye")
+
+
+# ------------------------- canonical record inside the published kind:0 (D1)
+
+def _kind0_with_record(record: dict, pubkey: str) -> dict:
+    return {"pubkey": pubkey,
+            "content": json.dumps({"agent_voice_binding": {
+                "card_id": "auth-test",
+                "acting_hash": "e" * 64,
+                "record": record}})}
+
+
+def test_binding_state_verifies_the_canonical_record(monkeypatch):
+    """A record verifies against the pinned signer and the reader's card."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from agent_voice import identity_binding as idb
+
+    key = Ed25519PrivateKey.generate()
+    pin = idb.public_hex(key)
+    card = {"id": "auth-test"}
+    record = idb.build_binding_record(
+        sid_id="sid_auth-test", card_id="auth-test", acting_hash="e" * 64,
+        pubkey_value="npub1" + "r" * 50, private_key=key)
+    events = {"events": [_kind0_with_record(record, "d" * 64)]}
+
+    async def fake_query(relay, authors, since, kinds=None):
+        return events["events"]
+
+    monkeypatch.setattr(cb.minipae, "query_authenticated", fake_query)
+
+    async def state(**kw):
+        return await cb.binding_state("d" * 64, "e" * 64, ["wss://r"],
+                                      **{"expected_card_id": card["id"],
+                                         "signer_pubkey_hex": pin, **kw})
+
+    assert asyncio.run(state()) == "verified"
+    # no pinned key: a record exists that cannot be checked -> fail closed
+    assert asyncio.run(state(signer_pubkey_hex=None)) == "unpinned"
+    # pinned to another key: the record is not ours
+    assert asyncio.run(state(signer_pubkey_hex="f" * 64)) == "invalid"
+    # record names another acting hash: a contradiction, not corruption
+    assert asyncio.run(cb.binding_state("d" * 64, "a" * 64, ["wss://r"],
+                                        expected_card_id=card["id"],
+                                        signer_pubkey_hex=pin)) == "mismatch"
+    # pre-contract carrier only (no record): readable, weaker
+    events["events"] = [{"pubkey": "d" * 64, "content": json.dumps(
+        {"agent_voice_binding": {"acting_hash": "e" * 64}})}]
+    assert asyncio.run(state()) == "legacy"
+
+
+def test_verdict_covers_record_states():
+    # a record that fails verification is never downgraded to the weak carrier
+    v = auth.verdict("invalid", has_acting_hash=True)
+    assert not v.allow and v.code == auth.BINDING_INVALID
+    v = auth.verdict("unpinned", has_acting_hash=True)
+    assert not v.allow and v.code == auth.BINDING_UNPINNED
+    # the pre-contract carrier keeps calls working, and is named in the rule
+    v = auth.verdict("legacy", has_acting_hash=True)
+    assert v.allow and v.rule == "legacy_binding"
+    # ... unless the operator requires the verified hash
+    v = auth.verdict("legacy", has_acting_hash=True, require_hash=True)
+    assert not v.allow and v.code == auth.BINDING_UNKNOWN

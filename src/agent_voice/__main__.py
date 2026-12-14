@@ -317,20 +317,53 @@ async def _main() -> int:
                         "checked (identity rule: binding_off). Per-signal caller "
                         "identity is still verified.")
         else:
+            # Which identity key is pinned for this company, and which SID
+            # the canonical record should name. No key provisioned means no
+            # record can be published or verified here (logged, not fatal).
+            from . import identity_binding as idb
+            _company = (os.environ.get(idb.COMPANY_ENV, "").strip()
+                        or str(card.get("organization_id") or card.get("organizationId") or "")
+                        or None)
+            try:
+                _identity_key = idb.load_identity_key(company=_company)
+                _pin = idb.public_hex(_identity_key) if _identity_key is not None else None
+            except idb.BindingError as e:
+                print(f"company identity key unusable: {e} — refusing to start "
+                      "(fail closed)", file=sys.stderr)
+                return 2
+            _sid_id = idb.sid_id_from_card(card) or \
+                (os.environ.get("AGENT_VOICE_SID_ID", "").strip() or None)
+            if _sid_id:
+                try:
+                    _sid_id = idb.normalize_sid_id(_sid_id)
+                except idb.BindingError as e:
+                    print(f"AGENT_VOICE_SID_ID unusable: {e}", file=sys.stderr)
+                    return 2
+            log.info("identity binding: sid=%s pinned_signer=%s",
+                     _sid_id or "(none)",
+                     (_pin[:16] + "...") if _pin else "(no identity key, "
+                     "canonical record cannot be published or verified)")
             try:
                 from .card_binding import binding_state as _binding_state
                 binding_state = await asyncio.wait_for(
                     _binding_state(identity.pubkey_hex,
-                                   session_context.acting_hash, relays),
+                                   session_context.acting_hash, relays,
+                                   expected_card_id=session_context.card_id,
+                                   signer_pubkey_hex=_pin),
                     timeout=20)
                 log.info("acting_hash binding: %s (card %s)", binding_state,
                          session_context.card_id)
             except Exception as e:
                 binding_state = "unreachable"
                 log.warning("acting_hash binding check failed: %s", e)
-            if binding_state == "mismatch":
-                print("published kind:0 binding names a different acting_hash "
-                      f"than CARD {session_context.card_id} — refusing to answer "
+            if binding_state in ("mismatch", "invalid", "unpinned"):
+                why = {
+                    "mismatch": "names a different acting_hash than CARD "
+                                f"{session_context.card_id}",
+                    "invalid": "is present but fails verification",
+                    "unpinned": "is present but no signer key is pinned here",
+                }[binding_state]
+                print(f"published kind:0 binding {why} — refusing to answer "
                       "calls (fail closed)", file=sys.stderr)
                 return 2
             if binding_state != "verified":

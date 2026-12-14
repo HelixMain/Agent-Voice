@@ -52,10 +52,16 @@ distinct:
 
 | State | Meaning | Effect |
 |---|---|---|
-| `verified` | kind:0 names this CARD's `acting_hash` | calls allowed (`binding_verified`) |
-| `mismatch` | kind:0 names a **different** hash | calls refused `binding_mismatch`; startup exits 2 |
-| `absent` | relays answered, nothing published | calls allowed, rule `nostr_only`, warning |
+| `verified` | canonical record verifies (pinned signer, card id, acting hash, door) | calls allowed (`binding_verified`) |
+| `legacy` | only the pre-contract carrier is published | allowed (`legacy_binding`); refused with `REQUIRE_ACTING_HASH=1` |
+| `mismatch` | a claim names a **different** hash/card | refused `binding_mismatch`; startup exits 2 |
+| `invalid` | record present and failing verification | refused `binding_invalid`; startup exits 2 |
+| `unpinned` | record present, no pinned signer key here | refused `binding_unpinned`; startup exits 2 |
+| `absent` | relays answered, nothing published | allowed, rule `nostr_only`, warning |
 | `unreachable` | no relay could be asked | as `absent`, louder |
+
+The canonical record and its bytes are described in
+`docs/identity-binding.md` (OMO contract `9cf5108`).
 
 A contradicting claim is fatal on its own. A missing claim is not, because
 callers are still verified per signal; set `AGENT_VOICE_REQUIRE_ACTING_HASH=1`
@@ -82,6 +88,8 @@ kept in `endpoint.refusals` for inspection.
 | `no_binding` | signal for a call that never had a verified offer |
 | `legacy_wrap` | one-layer wrap outside the migration window |
 | `binding_mismatch` | published kind:0 names another CARD hash |
+| `binding_invalid` | a canonical record fails signature/schema/expiry/door |
+| `binding_unpinned` | a canonical record exists but no signer key is pinned |
 | `card_unbound` | `REQUIRE_ACTING_HASH=1` and the card has no hash |
 | `binding_unknown` | `REQUIRE_ACTING_HASH=1` and the binding is absent/unreachable |
 | `session_other_caller` | resume of a session by a different pubkey |
@@ -100,7 +108,9 @@ kept in `endpoint.refusals` for inspection.
 
 ## 6. What this does not do (honest limits)
 
-- **It doesn't decide who may call.** Any npub with a valid signature can
+- **It doesn't decide who may call.** Invite tokens (`helix.invite-token/1`)
+  are defined and tested but nothing acts on them yet (see
+  `docs/identity-binding.md`). The statement below still holds today. Any npub with a valid signature can
   still open a fresh call and talk. That is authorization (invite token,
   allow-list, payment), not authentication, and is a separate checklist item.
 - **Loopback relays** trust the local machine, so `VERIFY_BINDING=0` there is

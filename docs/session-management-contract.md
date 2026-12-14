@@ -37,7 +37,7 @@ up:
   "tenant_id": "acme",
   "card_id": "acme-front-desk",
   "acting_hash": "sha256:…",
-  "sid_id": "sid-character-engine:acme-front-desk:v3",
+  "sid_id": "sid_acme-front-desk",
   "session_namespace": "mem/tenant/acme/sessions/",
   "greeting": "optional per-session opening line"
 }
@@ -45,7 +45,9 @@ up:
 
 - `tenant_id` — the customer this call belongs to. The endpoint never
   guesses it from the caller.
-- `sid_id` — which avatar/persona answered, so the avatar track and the
+- `sid_id` — underscore form `sid_<slug>` (canonical identity-binding
+  contract, OMO `9cf5108`, refuses the colon form; a colon id is normalised
+  at the boundary). Which avatar/persona answered, so the avatar track and the
   memory namespace agree (see `docs/ports-audit.md`, `avatar_render`).
 - `session_namespace` — where durable session state may be written. The
   endpoint keeps `mem/card/<card_id>/` as the default; this field only

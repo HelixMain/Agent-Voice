@@ -48,13 +48,16 @@ WRONG_SENDER = "wrong_sender"                # call is bound to another pubkey
 NO_BINDING = "no_binding"                    # signal for a call with no verified offer
 LEGACY_WRAP = "legacy_wrap"                  # one-layer wrap rejected by policy
 BINDING_MISMATCH = "binding_mismatch"        # npub claims a different CARD hash
+BINDING_INVALID = "binding_invalid"          # record present, fails verification
+BINDING_UNPINNED = "binding_unpinned"        # record present, no pinned signer
 CARD_UNBOUND = "card_unbound"                # acting_hash required, CARD has none
 BINDING_UNKNOWN = "binding_unknown"          # acting_hash required, unreachable
 SESSION_OTHER_CALLER = "session_other_caller"  # resume from another identity
 
 ALL_CODES = (
     UNVERIFIED_SENDER, WRONG_SENDER, NO_BINDING, LEGACY_WRAP,
-    BINDING_MISMATCH, CARD_UNBOUND, BINDING_UNKNOWN, SESSION_OTHER_CALLER,
+    BINDING_MISMATCH, BINDING_INVALID, BINDING_UNPINNED, CARD_UNBOUND,
+    BINDING_UNKNOWN, SESSION_OTHER_CALLER,
 )
 
 VERIFY_ENV = "AGENT_VOICE_VERIFY_BINDING"
@@ -160,6 +163,26 @@ def verdict(binding: str | None, has_acting_hash: bool,
         return IdentityVerdict(
             False, "binding_mismatch", BINDING_MISMATCH,
             "published kind:0 names a different CARD acting_hash")
+    if binding == "invalid":
+        # A record exists and does not verify: corrupt or hostile, never a
+        # reason to fall back to the weaker pre-contract carrier.
+        return IdentityVerdict(
+            False, "binding_invalid", BINDING_INVALID,
+            "published canonical record failed verification")
+    if binding == "unpinned":
+        return IdentityVerdict(
+            False, "binding_unpinned", BINDING_UNPINNED,
+            "a published record is present but no signer key is pinned")
+    if binding == "legacy":
+        # Pre-contract carrier only (no canonical record yet). Readable and
+        # still signed by the npub, but weaker than a record: allowed so
+        # existing deployments keep answering, refused when the operator
+        # requires the acting hash, and named in the logs.
+        if require_hash:
+            return IdentityVerdict(False, "legacy_binding", BINDING_UNKNOWN,
+                                   "only the pre-contract carrier is published")
+        return IdentityVerdict(True, "legacy_binding",
+                               detail="pre-contract carrier, no canonical record")
     detail = f"binding state: {binding or 'not checked'}"
     if require_hash:
         return IdentityVerdict(False, "binding_unknown", BINDING_UNKNOWN, detail)
