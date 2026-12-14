@@ -85,6 +85,45 @@ AGENT_VOICE_SECKEY=… AGENT_VOICE_RELAYS=wss://relay.primal.net \
   AGENT_VOICE_HTTP_BRIDGE=loopback python -m agent_voice   # observed: model download first
 ```
 
+## §14 deploy-safety check (measured, this host)
+
+Repeatable in three phases, each run individually; run them in a fresh
+temp dir + fresh venv and delete both afterwards (disk is tight).
+
+1. **Clean install.** Fresh venv, follow the README exactly:
+   `pip install -r requirements.txt` (exit 0), then
+   `pip install -e '.[dev]'` (exit 0; a runtime-only install has no
+   pytest, by design, and the README now says so with the command).
+   Findings fixed by test: `piper-tts` and `openai` were missing from
+   the documented install, so a fresh deployment could neither speak
+   nor answer with the default backend while the suite stayed green
+   (both are lazily imported). Suite in the fresh venv:
+   **194 passed, 1 skipped** (avatar tests skip by name without SID's
+   optional `sid-render-adapters`); pronunciation smoke 12/12;
+   unittest 6 OK. Endpoint start from the fresh install reached
+   "VoiceEndpoint live" + relay subscribe with the documented env.
+2. **Upgrade.** Previous commit (`2b76a04`) installed + tested in one
+   venv (175 passed, 1 skipped), then upgraded in place to the next
+   commit, reinstall exit 0, suite green again. State carry-over is
+   also unit-proven (`tests/test_failure_recovery.py`): a `seckey`
+   state file written by the old code loads under the new code with
+   the same key/npub and the file byte-identical afterwards (checked
+   against archived old `src/`), and a corrupt state file is refused
+   with `ValueError`, never silently replaced by a new identity.
+3. **Failure recovery.** `tests/test_failure_recovery.py` proves the
+   avatar-outage path end to end: renderer absent -> call answered
+   audio-only, video m-line refused (port 0), zero video frames, exact
+   blocker logged; renderer registered in-process -> the NEXT call on
+   the same endpoint negotiates real video, no restart. Broken
+   identity config now refuses by name at startup
+   (`agent-voice: invalid identity key: ...`, exit 2, no traceback)
+   instead of crashing raw or inventing a key.
+
+Limits of this check: no second device / cross-NAT proof (no TURN
+client call made here), no live public-relay call in the §14 run
+itself (endpoint reached relay-subscribe only), and the invite gate
+remains off unless `AGENT_VOICE_REQUIRE_INVITE=1` is set.
+
 ## Known deployment limits
 
 - Cross-NAT media works only with a reachable TURN server; the local

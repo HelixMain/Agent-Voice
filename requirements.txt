@@ -22,6 +22,17 @@ numpy>=1.24.0
 moonshine-voice>=0.1.5
 faster-whisper>=1.0.0
 
+# TTS. Piper is the local/offline voice and ships with the bundled model in
+# voices/. Without this package a fresh install answers but CANNOT SPEAK
+# (startup logs "no TTS available"); measured in the §14 clean-install check.
+# edge-tts stays an optional fallback, not installed by default (it 403s from
+# this host; Piper is the sovereign path).
+piper-tts>=1.2.0
+
+# LLM client for the default `deepseek` and `generic` backends. Without it the
+# first real call raises ImportError; also measured in the clean-install check.
+openai>=1.0.0
+
 # Sibling repos, pinned.
 # HTTP bridge (AGENT_VOICE_HTTP_PORT activates it)
 fastapi>=0.115.0

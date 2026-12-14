@@ -263,7 +263,16 @@ async def _main() -> int:
 
     state_dir = Path(os.environ.get("AGENT_VOICE_STATE",
                                     str(Path.home() / ".agent-voice")))
-    identity = Identity(_load_or_create_seckey(state_dir))
+    try:
+        seckey = _load_or_create_seckey(state_dir)
+    except ValueError as exc:
+        # Broken identity config (bad env hex or corrupt state file): refuse
+        # by name with exit 2, never a traceback and never a fresh identity.
+        print(f"agent-voice: invalid identity key: {exc} "
+              f"(check AGENT_VOICE_SECKEY or the state file in {state_dir})",
+              file=sys.stderr)
+        return 2
+    identity = Identity(seckey)
 
     relays = [r.strip() for r in
               os.environ.get("AGENT_VOICE_RELAYS", DEFAULT_RELAY).split(",")

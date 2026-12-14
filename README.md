@@ -66,8 +66,14 @@ tools/check_pronunciation.py  Phoneme check (needs the Piper model)
 
 ## Run
 
-Install dependencies (see `requirements.txt`; sibling repos are pinned
-to commits), then:
+Install the runtime dependencies (`requirements.txt`; sibling repos are
+pinned to commits):
+
+```bash
+python3 -m pip install -r requirements.txt
+```
+
+then:
 
 ```bash
 export PYTHONPATH=src
@@ -86,12 +92,24 @@ Key environment variables: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`,
 
 ## Tests
 
+A clean runtime install does **not** include the test runner. Install the
+declared dev extra once (this is what the clean-install check does):
+
+```bash
+python3 -m pip install -e '.[dev]'   # pytest + pytest-asyncio from pyproject
+```
+
+Then:
+
 ```bash
 export PYTHONPATH=src
-python3 -m pytest tests/                # needs pytest-asyncio for async tests
+python3 -m pytest tests/
 python3 tests/test_pronunciation.py     # standalone smoke, no model needed
 python3 -m unittest tests.test_card_md_grounding_unittest
 ```
+
+The avatar-delivery tests skip by name with the reason when SID's optional
+`sid-render-adapters` package is absent; audio-only calls are unaffected.
 
 ## Status
 
