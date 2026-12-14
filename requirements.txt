@@ -30,7 +30,14 @@ uvicorn>=0.30.0
 # Optional avatar-mode dependency (AGENT_VOICE_VIDEO=avatar only; imported
 # lazily, absence degrades to audio-only). Pinned, verified by ls-remote:
 # sid-character-engine @ git+https://github.com/HelixMain/sid-character-engine.git@947f9f543f7c44d9554d2c5112090af17896bea7
-agent-phone @ git+https://github.com/cryptonomicsed-byte/agent-phone.git@39d91960ba70c0be2da9bab6c271530d896a9507
+# Bumped 39d9196 -> 2c4f356 (Bino-corrected URL): the old pin was the read-only
+# original upstream (cryptonomicsed-byte/agent-phone), which has no
+# parse_signal_verified (added in 7a022c9) - fresh installs came up fail-closed
+# and three test modules could not import. The maintained repo is
+# HelixMain/Agent-phone; 7a022c9 is an ancestor of 2c4f356. Proof: that exact
+# URL@sha installed into a scratch venv, which imports parse_signal_verified,
+# and the routing/avatar/session tests pass against it.
+agent-phone @ git+https://github.com/HelixMain/Agent-phone.git@2c4f3562a378a972d554d1b54a0113f54dc2e5b4
 # Bumped 99eb98b -> 617aa98 (Round 4 pin audit): old pin resolved but was 6
 # commits behind verified head 617aa98 (ancestor check YES); venv already
 # imports the 617aa98 sibling checkout, full suite + live call re-verified
