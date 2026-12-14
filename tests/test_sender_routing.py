@@ -27,13 +27,13 @@ def _endpoint():
     ep = VoiceEndpoint(callee, [], card={"id": "x"}, agent_backend="echo")
     calls = {"offer": [], "ice": [], "close": []}
 
-    async def fake_answer(sig, caller_pubkey):
+    async def fake_answer(sig, caller_pubkey, sender_hex=""):
         calls["offer"].append((sig, caller_pubkey))
 
     async def fake_ice(sig):
         calls["ice"].append(sig)
 
-    async def fake_close(call_id):
+    async def fake_close(call_id, reason=""):
         calls["close"].append(call_id)
 
     ep._answer_offer = fake_answer

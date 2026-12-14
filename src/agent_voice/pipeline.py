@@ -621,9 +621,12 @@ class CardGroundedAgent:
     """
 
     def __init__(self, bot_name, backend="deepseek", card=None,
-                 system=None):
+                 system=None, history=None):
         self.bot_name = bot_name
         self.backend = backend
+        # Prior (user, assistant) turns from the same session, so a resumed
+        # call continues the conversation instead of starting cold.
+        self.history = history if history is not None else []
         if system:
             self.system = system
         elif card:
@@ -654,13 +657,23 @@ class CardGroundedAgent:
         elif backend != "echo":
             raise ValueError(f"unknown backend: {backend}")
 
+    def messages(self, text: str) -> list:
+        """Chat messages for one turn: system prompt, prior session turns, input."""
+        messages = [{"role": "system", "content": self.system}]
+        for user, assistant in self.history:
+            messages.append({"role": "user", "content": user})
+            messages.append({"role": "assistant", "content": assistant})
+        messages.append({"role": "user", "content": text})
+        return messages
+
     def reply(self, text: str) -> str:
         if self.backend == "echo":
-            return f"You said: {text}"
+            if not self.history:
+                return f"You said: {text}"
+            return f"You said: {text} (continuing, {len(self.history)} earlier turn(s))"
         resp = self._client.chat.completions.create(
             model=self._model,
-            messages=[{"role": "system", "content": self.system},
-                      {"role": "user", "content": text}],
+            messages=self.messages(text),
             max_tokens=150,
             temperature=0.7,
         )
@@ -685,15 +698,26 @@ class Synthesizer:
 class VoicePipeline:
     """Full turn: transcribe -> CARD-grounded think -> speak."""
 
+    # Turns kept across a resumed session. Bounded so a long call cannot grow
+    # the prompt without limit (the whole point is continuity, not a transcript).
+    HISTORY_LIMIT = 20
+
     def __init__(self, bot_name, outbound: QueueAudioTrack,
                  agent_backend="deepseek", stt_model="base",
-                 tts_voice="en-US-AriaNeural", card=None, agent_system=None):
+                 tts_voice="en-US-AriaNeural", card=None, agent_system=None,
+                 history: list | None = None, on_turn=None):
         self.bot_name = bot_name
         self.outbound = outbound
         self.card = card if isinstance(card, dict) else {}
         self.stt = Transcriber(stt_model)
+        # history: prior (user, assistant) turns, carried over when a dropped
+        # call resumes the same session. on_turn reports each finished turn so
+        # the session record can keep them for the next reconnect.
+        self.history = history if history is not None else []
+        self._on_turn = on_turn
         self.agent = CardGroundedAgent(
-            bot_name, agent_backend, card=card, system=agent_system)
+            bot_name, agent_backend, card=card, system=agent_system,
+            history=self.history)
         # Local sovereign TTS first (Piper/ONNX): edge-tts 403s from
         # blocked datacenter IPs. Falls back to the original Synthesizer
         # if the local chain cannot be built, so speech never regresses.
@@ -749,6 +773,7 @@ class VoicePipeline:
             if not reply:
                 return
             log.info(f"[{self.bot_name}] says: {reply}")
+            self._remember_turn(text, reply)
             try:
                 pcm48 = await self.tts.synth(reply)
             except Exception as e:
@@ -756,9 +781,20 @@ class VoicePipeline:
                 return
             self.outbound.put_pcm(pcm48)
 
+    def _remember_turn(self, user: str, assistant: str) -> None:
+        """Keep a finished turn for the session (survives a reconnect)."""
+        self.history.append((user, assistant))
+        overflow = len(self.history) - self.HISTORY_LIMIT
+        if overflow > 0:
+            del self.history[:overflow]
+        if self._on_turn is not None:
+            try:
+                self._on_turn(user, assistant)
+            except Exception as e:  # reporting must never break a turn
+                log.warning(f"[{self.bot_name}] on_turn report failed: {e}")
+
     def _opening_line(self) -> str | None:
         return opening_line(self.card)
-
     async def greet(self, text: str | None = None) -> None:
         """Speak on connect so the caller knows the agent is live."""
         msg = (text or _ENV_GREETING or self._opening_line() or GREETING).strip()

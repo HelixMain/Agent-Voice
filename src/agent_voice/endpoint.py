@@ -10,10 +10,12 @@ with NIP-42 AUTH support for relays that require authentication.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
 import os
+import secrets
 import time
 
 log = logging.getLogger(__name__)
@@ -34,6 +36,7 @@ try:
     # unavailable we fail closed in _handle_event (never guess caller
     # from event["pubkey"]).
     from agent_phone import parse_signal_verified
+    from agent_phone.signaling import build_signal_wrap
     HAS_VERIFIED_PARSER = True
 except ImportError:
     parse_signal_verified = None  # type: ignore[assignment]
@@ -56,6 +59,85 @@ KIND_AUTH = 22242
 # fail closed) rejects them; =1/true/yes accepts explicitly; unset accepts
 # with a loud warning until the phase-out date, after which unset rejects.
 LEGACY_ONELAYER_PHASEOUT = "2027-01-01"
+
+# --- session recovery (Wave 1 item 1) ---------------------------------------
+# A live call is bound to a *session*, not to one peer connection. When the
+# WebRTC peer drops (network change, browser tab throttled, ICE failure) the
+# endpoint keeps the session - id, caller binding, CARD memory and the last
+# turns of conversation - for a grace window, and a caller that reconnects
+# with `reason="resume:<session_id>"` on a fresh offer continues the SAME
+# session instead of starting a new one (so the greeting is not repeated).
+# The session id is handed to the caller in the answer:
+# reason="session:<session_id>".
+#
+# AGENT_VOICE_SESSION_GRACE_SECONDS: unset = 120s; 0 disables recovery
+# (a drop closes the session immediately); a non-numeric or negative value
+# fails closed to 0.
+SESSION_GRACE_ENV = "AGENT_VOICE_SESSION_GRACE_SECONDS"
+DEFAULT_SESSION_GRACE = 120.0
+MAX_SESSION_GRACE = 3600.0
+RESUME_PREFIX = "resume:"
+SESSION_PREFIX = "session:"
+
+
+def _session_grace_seconds() -> float:
+    """Grace window for a dropped peer, in seconds. Invalid -> 0 (fail closed)."""
+    raw = os.environ.get(SESSION_GRACE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_SESSION_GRACE
+    try:
+        value = float(raw)
+    except ValueError:
+        log.warning("%s=%r is not a number; session recovery disabled",
+                    SESSION_GRACE_ENV, raw)
+        return 0.0
+    if value < 0 or value != value:  # negative or NaN
+        log.warning("%s=%r invalid; session recovery disabled",
+                    SESSION_GRACE_ENV, raw)
+        return 0.0
+    return min(value, MAX_SESSION_GRACE)
+
+
+def _resume_target(reason: str | None) -> str | None:
+    """Session id a caller asks to resume (offer reason 'resume:<id>')."""
+    if not reason or not reason.startswith(RESUME_PREFIX):
+        return None
+    sid = reason[len(RESUME_PREFIX):].strip()
+    return sid or None
+
+
+@dataclasses.dataclass
+class SessionRecord:
+    """One call session, survives peer-connection loss for the grace window."""
+    session_id: str
+    caller_hex: str
+    card: dict
+    created_at: float
+    last_seen: float
+    greeted: bool = False
+    turns: list = dataclasses.field(default_factory=list)
+    pipeline: object | None = None
+    call_id: str | None = None
+    grace_deadline: float | None = None
+    expiry_task: object | None = None
+    finished: bool = False
+    greet: object | None = None  # per-peer-connection greeting closure
+
+    HISTORY_LIMIT = 20
+
+    def touch(self) -> None:
+        self.last_seen = time.time()
+
+    def record_turn(self, user: str, assistant: str) -> None:
+        self.turns.append((user, assistant))
+        overflow = len(self.turns) - self.HISTORY_LIMIT
+        if overflow > 0:
+            del self.turns[:overflow]
+        self.last_seen = time.time()
+
+    @property
+    def in_grace(self) -> bool:
+        return self.grace_deadline is not None and not self.finished
 
 
 def _legacy_onelayer_authorized() -> bool:
@@ -235,6 +317,11 @@ class VoiceEndpoint:
         self.callers: dict[str, str] = {}
         self._call_started: dict[str, float] = {}
         self.sessions: dict[str, CallSession] = {}
+        # session_id -> SessionRecord (survives a dropped peer for the grace
+        # window) and call_id -> session_id for the calls currently up.
+        self.session_records: dict[str, SessionRecord] = {}
+        self._call_session: dict[str, str] = {}
+        self.turn_reports: list[tuple[str, str, str]] = []  # (sid, user, reply) audit trail
         self.peer_connections: dict[str, RTCPeerConnection] = {}
         self._running = False
 
@@ -317,20 +404,43 @@ class VoiceEndpoint:
                  f"from verified sender {sender_hex[:12]}... (layer={layer})")
 
         if sig.type is SignalType.OFFER:
-            await self._answer_offer(sig, caller_pubkey)
+            await self._answer_offer(sig, caller_pubkey, sender_hex)
         elif sig.type is SignalType.HANGUP:
-            await self._close_call(sig.call_id)
+            await self._close_call(sig.call_id, reason=sig.reason or "")
         elif sig.type is SignalType.ICE:
             await self._add_ice(sig)
         # ANSWER is for callers; we only receive calls in v1
 
-    async def _answer_offer(self, sig, caller_pubkey: bytes) -> None:
-        """Set up WebRTC, create answer, publish via Nostr."""
+    async def _answer_offer(self, sig, caller_pubkey: bytes,
+                            sender_hex: str = "") -> None:
+        """Set up WebRTC for an offer, resuming a held session when asked.
+
+        A fresh offer with reason='resume:<session_id>' from the SAME verified
+        sender continues that session (id kept, context kept, greeting not
+        repeated) while the grace window is open. Anything else - wrong
+        sender, unknown session, expired window - starts a new session; a
+        resume claim is never honoured across identities.
+        """
         if sig.call_id in self.peer_connections:
             # Relay redelivery after a reconnect (subscription `since`
             # window) must not spawn a second pc/answer for the same call.
             log.warning(f"duplicate offer for call {sig.call_id[:8]}... ignored")
             return
+        record = self._resume_session(sig, sender_hex)
+        if record is None:
+            record = SessionRecord(
+                session_id=secrets.token_hex(8),
+                caller_hex=sender_hex,
+                card=dict(self.card or {}),
+                created_at=time.time(), last_seen=time.time())
+            self.session_records[record.session_id] = record
+            log.info("session %s created for call %s...",
+                     record.session_id, sig.call_id[:8])
+        else:
+            log.info(f"session {record.session_id} resumed by call {sig.call_id[:8]}... "
+                     f"({len(record.turns)} prior turn(s), greeting not repeated)")
+        record.call_id = sig.call_id
+        self._call_session[sig.call_id] = record.session_id
         session = CallSession(self.identity)
         session.on_signal(sig, caller_pubkey)
         self.sessions[sig.call_id] = session
@@ -381,10 +491,25 @@ class VoiceEndpoint:
                 card = dict(self.card or {})
                 card["memory"] = memory
                 log.info("card memory: %d entr(ies) loaded for this call", len(memory))
-            pipeline = VoicePipeline(
-                self.identity.npub[:16], outbound,
-                agent_backend=self.agent_backend,
-                card=card, agent_system=self.agent_system)
+            if record.pipeline is not None:
+                # RESUMED session: same pipeline (same CARD grounding, card
+                # memory and conversation history), new outbound track for the
+                # new peer connection. Nothing about the agent is rebuilt.
+                pipeline = record.pipeline
+                pipeline.outbound = outbound
+                log.info("voice pipeline reused for resumed session %s",
+                         record.session_id)
+            else:
+                pipeline = VoicePipeline(
+                    self.identity.npub[:16], outbound,
+                    agent_backend=self.agent_backend,
+                    card=card, agent_system=self.agent_system,
+                    # One source of truth: the pipeline writes turns straight
+                    # into the session record, and the callback only marks it
+                    # active (a resumed call sees the very same list).
+                    history=record.turns,
+                    on_turn=lambda u, a: record.touch())
+                record.pipeline = pipeline
             log.info(f"voice pipeline attached for {sig.call_id[:8]}...")
             if self.session_context is not None:
                 log.info("session context at call start: %s",
@@ -404,18 +529,22 @@ class VoiceEndpoint:
         # ValueError("None is not in list") (verified live). Negotiate,
         # never force: no m=video in offer -> stay audio-only.
         _offer_has_video = "m=video" in (sig.sdp or "")
+        _video_attached = False
         if _vmode == "test" and _offer_has_video:
             pc.addTrack(TestPatternVideoTrack())
+            _video_attached = True
             log.info(f"video test track attached for {sig.call_id[:8]}...")
         elif _vmode == "avatar" and _offer_has_video:
             try:
                 pc.addTrack(make_avatar_track(card=self.card))
+                _video_attached = True
                 log.info(f"video avatar track attached for {sig.call_id[:8]}...")
             except Exception as e:
                 log.warning("avatar unavailable, continuing audio-only: %s", e)
         elif _vmode == "camera" and _offer_has_video:
             try:
                 pc.addTrack(make_camera_track())
+                _video_attached = True
                 log.info(f"video camera track attached for {sig.call_id[:8]}...")
             except Exception as e:
                 log.warning("video unavailable, continuing audio-only: %s", e)
@@ -423,7 +552,7 @@ class VoiceEndpoint:
             log.info("video=%s requested but offer has no m=video — "
                      "continuing audio-only", _vmode)
 
-        _greeted = {"done": False}
+        _greeted = record
 
         async def _greet_once():
             """Speak once media is actually up.
@@ -432,10 +561,13 @@ class VoiceEndpoint:
             the offer SDP arrives, which can be seconds before ICE/DTLS complete;
             queueing the greeting then drains it into a dead transport by the time
             media starts, so the caller hears a fragment or nothing.
+
+            Greeting state lives on the session record, so a resumed session
+            never greets twice.
             """
-            if _greeted["done"] or pipeline is None:
+            if _greeted.greeted or pipeline is None:
                 return
-            _greeted["done"] = True
+            _greeted.greeted = True
             await pipeline.greet()
 
         @pc.on("track")
@@ -447,20 +579,182 @@ class VoiceEndpoint:
 
         @pc.on("connectionstatechange")
         async def on_state():
-            log.info(f"call {sig.call_id[:8]}: {pc.connectionState}")
-            if pc.connectionState == "connected":
-                asyncio.ensure_future(_greet_once())
-            if pc.connectionState in ("failed", "closed"):
-                await self._close_call(sig.call_id)
+            await self._on_pc_state(sig.call_id, pc.connectionState)
+
+        @pc.on("iceconnectionstatechange")
+        async def on_ice_state():
+            # ICE is the earlier, more reliable drop signal in aiortc (a peer
+            # that vanishes trips ICE 'failed' while connectionState lingers).
+            await self._on_pc_state(sig.call_id, pc.iceConnectionState)
 
         await pc.setRemoteDescription(RTCSessionDescription(
             sdp=sig.sdp, type="offer"))
+        if not _video_attached:
+            # We send no video and consume none (no inbound video pipeline),
+            # so reject the caller's video m-line (port 0) instead of answering
+            # recvonly: the phone would otherwise stream its camera for nothing.
+            for _t in pc.getTransceivers():
+                if _t.kind == "video" and not _t.stopped:
+                    await _t.stop()
+                    log.info("video not active (mode=%s): rejected the "
+                             "caller video m-line for %s...", _vmode,
+                             sig.call_id[:8])
         answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
 
-        answer_event = session.answer(pc.localDescription.sdp)
+        # Greeting is queued by _on_pc_state once media is actually up.
+        record.greet = _greet_once
+        session.answer(pc.localDescription.sdp)  # advance the call state machine
+        # Answer carries the session id so a reconnecting caller can ask to
+        # resume this exact session instead of opening a new one.
+        answer_event = build_signal_wrap(
+            self.identity, caller_pubkey,
+            json.dumps({"type": SignalType.ANSWER.value,
+                        "call_id": sig.call_id,
+                        "sdp": pc.localDescription.sdp,
+                        "reason": f"{SESSION_PREFIX}{record.session_id}"}))
         await self._publish(answer_event)
-        log.info(f"answered call {sig.call_id[:8]}...")
+        log.info(f"answered call {sig.call_id[:8]}... (session {record.session_id})")
+
+    # --- session lifecycle -------------------------------------------
+
+    async def _on_pc_state(self, call_id: str, state: str) -> None:
+        """One place for peer-state transitions (both ICE and connection).
+
+        'connected' greets once per session; a failure/closure hands the call to
+        _session_lost, which holds the session for the grace window.
+        """
+        log.info("call %s... peer state: %s", call_id[:8], state)
+        sid = self._call_session.get(call_id)
+        record = self.session_records.get(sid) if sid else None
+        if state == "connected" and record is not None:
+            record.last_seen = time.time()
+            if record.greet is not None:
+                asyncio.ensure_future(record.greet())
+            return
+        if state in ("failed", "closed", "disconnected"):
+            await self._session_lost(call_id, state)
+
+    def _resume_session(self, sig, sender_hex: str) -> "SessionRecord | None":
+        """Session a resume-offer may continue; None means start a new one.
+
+        Fail closed on every doubt: unknown session id, a different verified
+        sender, an expired/disabled window, or no resume token at all.
+        """
+        sid = _resume_target(getattr(sig, "reason", None))
+        if sid is None:
+            return None
+        record = self.session_records.get(sid)
+        if record is None or record.finished:
+            log.warning("resume for unknown/finished session %s; starting a new one",
+                        sid)
+            return None
+        if record.caller_hex != sender_hex:
+            log.warning("resume for session %s from a different sender; "
+                        "starting a new session (fail closed)", sid)
+            return None
+        if not record.in_grace:
+            log.warning("resume for session %s but it is not in a grace window; "
+                        "starting a new one", sid)
+            return None
+        if record.expiry_task is not None:
+            record.expiry_task.cancel()
+            record.expiry_task = None
+        record.grace_deadline = None
+        record.last_seen = time.time()
+        return record
+
+    async def _session_lost(self, call_id: str, state: str) -> None:
+        """Peer connection dropped: hold the session, or close it for good.
+
+        Only the WebRTC peer is gone here - the session (id, caller, card
+        memory, conversation turns) is kept for AGENT_VOICE_SESSION_GRACE_SECONDS
+        so a reconnecting caller resumes it. 'disconnected' can recover on its
+        own, so it is re-checked shortly before anything is torn down.
+        """
+        pc = self.peer_connections.get(call_id)
+        if pc is None:
+            # A concurrent branch (ICE and connection state fire together)
+            # already tore the peer down; still drop any surviving bindings.
+            await self._teardown_pc(call_id)
+            return
+        if state == "disconnected" and pc.connectionState == "disconnected":
+            await asyncio.sleep(5.0)
+            if pc.connectionState == "connected":
+                log.info("call %s... recovered from disconnected", call_id[:8])
+                return
+            if self.peer_connections.get(call_id) is not pc:
+                return
+        sid = self._call_session.get(call_id)
+        record = self.session_records.get(sid) if sid else None
+        grace = _session_grace_seconds()
+        held = record is not None and not record.finished and grace > 0
+        if held:
+            # Mark the session held BEFORE the teardown await, so a concurrent
+            # ICE/connection state branch sees it as in-grace, not as a drop.
+            record.grace_deadline = time.time() + grace
+            record.expiry_task = asyncio.ensure_future(
+                self._expire_session(record, grace))
+            log.info("session %s in grace for %.0fs after peer %s (call %s...); "
+                     "reconnect with reason='%s%s' to resume",
+                     record.session_id, grace, state, call_id[:8],
+                     RESUME_PREFIX, record.session_id)
+        await self._teardown_pc(call_id)
+        if not held:
+            await self._close_call(call_id, reason=f"peer {state}")
+
+    async def _expire_session(self, record: "SessionRecord", grace: float) -> None:
+        """Close a held session once its grace window runs out."""
+        try:
+            await asyncio.sleep(grace)
+        except asyncio.CancelledError:
+            return
+        if record.finished or not record.in_grace:
+            return
+        log.info("session %s grace expired (%.0fs); closing",
+                 record.session_id, grace)
+        await self._finalize_session(record, reason="grace expired")
+
+    async def _teardown_pc(self, call_id: str) -> None:
+        """Close the peer connection and drop the per-call bindings."""
+        pc = self.peer_connections.pop(call_id, None)
+        if pc is not None:
+            try:
+                await pc.close()
+            except Exception as e:
+                log.warning("peer close failed for %s...: %s", call_id[:8], e)
+        self.sessions.pop(call_id, None)
+        self.callers.pop(call_id, None)
+        self._call_started.pop(call_id, None)
+
+    async def _finalize_session(self, record: "SessionRecord",
+                                reason: str = "closed") -> None:
+        """Finish a session for good: one bounded learning, then forget it."""
+        if record.finished:
+            return
+        record.finished = True
+        if record.expiry_task is not None:
+            record.expiry_task.cancel()
+            record.expiry_task = None
+        record.grace_deadline = None
+        if record.call_id:
+            await self._teardown_pc(record.call_id)
+            self._call_session.pop(record.call_id, None)
+        self.session_records.pop(record.session_id, None)
+        started = record.created_at
+        # Write one bounded learning so this card's agent accumulates call
+        # history at mem/card/<id>/learnings. Best-effort: a memory outage must
+        # never surface as a call error.
+        if self.card_memory is not None:
+            try:
+                dur = int(time.time() - started) if started else 0
+                stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                self.card_memory.append_learning(
+                    f"{stamp} session {record.session_id[:8]} "
+                    f"({dur}s, {len(record.turns)} turn(s), {reason})")
+            except Exception as e:
+                log.warning(f"card memory write failed for {record.session_id[:8]}: {e}")
+        log.info("session %s finished (%s)", record.session_id, reason)
 
     async def _pump_audio(self, track, pipeline) -> None:
         """Feed inbound audio into the pipeline, segmented by energy.
@@ -520,24 +814,20 @@ class VoiceEndpoint:
         except Exception as e:
             log.warning(f"addIceCandidate failed for {sig.call_id[:8]}: {e}")
 
-    async def _close_call(self, call_id: str) -> None:
-        pc = self.peer_connections.pop(call_id, None)
-        if pc:
-            await pc.close()
-        self.sessions.pop(call_id, None)
-        self.callers.pop(call_id, None)
-        started = self._call_started.pop(call_id, None)
+    async def _close_call(self, call_id: str, reason: str = "") -> None:
+        """Close a call for good (caller hangup, refused call, grace expiry).
+
+        An explicit teardown ends the session immediately: no grace window,
+        because the caller said goodbye rather than losing the network.
+        """
+        sid = self._call_session.pop(call_id, None)
+        record = self.session_records.get(sid) if sid else None
+        if record is not None:
+            await self._finalize_session(record, reason=reason or "hangup")
+            return
+        await self._teardown_pc(call_id)
+        self._call_started.pop(call_id, None)
         log.info(f"call {call_id[:8]}... closed")
-        # Write one bounded learning so this card's agent accumulates call
-        # history at mem/card/<id>/learnings. Best-effort: a memory outage must
-        # never surface as a call error.
-        if self.card_memory is not None:
-            try:
-                dur = int(time.time() - started) if started else 0
-                stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                self.card_memory.append_learning(f"{stamp} call {call_id[:8]} ({dur}s)")
-            except Exception as e:
-                log.warning(f"card memory write failed for {call_id[:8]}: {e}")
 
     async def _relay_loop(self, relay: str) -> None:
         """Subscribe to one relay; reconnect on failure."""

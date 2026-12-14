@@ -44,6 +44,10 @@ const agentPubkey = nip19.decode(agentNpub).data;
 
 const pool = new SimplePool();
 let pc = null, callId = null, sub = null, hungUp = false;
+let stream = null;              // microphone, kept across reconnects
+let sessionId = null;           // handed to us by the agent in the answer
+let resumeAttempts = 0;
+const MAX_RESUME_ATTEMPTS = 3;
 const mySeckey = generateSecretKey();
 const myPubkey = getPublicKey(mySeckey);
 
@@ -69,60 +73,101 @@ function decryptSignal(ev) {
   return JSON.parse(nip44.v2.decrypt(ev.content, convKey));
 }
 
+function newCallId() {
+  return [...crypto.getRandomValues(new Uint8Array(8))]
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function buildIceServers() {
+  const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+  try {
+    const c = await (await fetch('/turn-creds', { cache: 'no-store' })).json();
+    (Array.isArray(c.urls) ? c.urls : [c.urls]).forEach(u =>
+      iceServers.push({ urls: u, username: c.username, credential: c.credential }));
+  } catch (e) { console.warn('TURN creds fetch failed, STUN-only:', e); }
+  return iceServers;
+}
+
+// One subscription for the whole call: it survives a dropped peer connection
+// because signals are matched against the CURRENT callId.
+function subscribeSignals() {
+  sub = pool.subscribeMany(relayUrls,
+    [{ kinds: [1059], '#p': [myPubkey], since: Math.floor(Date.now()/1000) - 5 }],
+    { onevent(ev) {
+        let sig;
+        try { sig = decryptSignal(ev); } catch { return; }
+        if (sig.call_id !== callId) return;
+        if (sig.type === 'answer') {
+          // The agent names the session so a drop can resume it, not restart it.
+          if (typeof sig.reason === 'string' && sig.reason.startsWith('session:')) {
+            sessionId = sig.reason.slice('session:'.length);
+          }
+          resumeAttempts = 0;
+          pc.setRemoteDescription({ type: 'answer', sdp: sig.sdp }).catch(()=>{});
+        } else if (sig.type === 'ice' && sig.candidate) {
+          pc.addIceCandidate(new RTCIceCandidate(sig.candidate)).catch(()=>{});
+        } else if (sig.type === 'hangup') {
+          cleanup(); setStatus('Call ended');
+        }
+      }});
+}
+
+// Open (or reopen) the peer connection. resuming=true sends the session id, so
+// the agent continues the same session: same conversation, no repeated greeting.
+async function openPeer(resuming) {
+  if (hungUp) return;
+  callId = newCallId();
+  pc = new RTCPeerConnection({ iceServers: await buildIceServers() });
+  stream.getTracks().forEach(t => pc.addTrack(t, stream));
+  pc.ontrack = e => {
+    if (e.track.kind === 'video') {
+      remoteVideo.srcObject = e.streams[0];
+      remoteVideo.hidden = false;
+    } else {
+      remoteAudio.srcObject = e.streams[0];
+    }
+  };
+  pc.onicecandidate = e => {
+    if (e.candidate) sendSignal('ice', { candidate: e.candidate.toJSON() }).catch(()=>{});
+  };
+  pc.onconnectionstatechange = () => {
+    const state = pc.connectionState;
+    if (state === 'connected') { resumeAttempts = 0; setStatus('Connected — you can talk'); }
+    if ((state === 'failed' || state === 'disconnected') && !hungUp) scheduleResume(state);
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  const extra = { sdp: offer.sdp };
+  if (resuming && sessionId) extra.reason = 'resume:' + sessionId;
+  setStatus(resuming ? 'Reconnecting…' : 'Ringing…');
+  await sendSignal('offer', extra);
+}
+
+function scheduleResume(state) {
+  if (hungUp) return;
+  if (!sessionId || resumeAttempts >= MAX_RESUME_ATTEMPTS) {
+    setStatus(state === 'disconnected' ? 'Connection lost' : 'Call dropped');
+    return;
+  }
+  resumeAttempts += 1;
+  setStatus(`Reconnecting (${resumeAttempts}/${MAX_RESUME_ATTEMPTS})…`);
+  const old = pc; pc = null;
+  old?.close();
+  setTimeout(() => openPeer(true).catch(e => {
+    console.warn('resume failed', e); scheduleResume('failed');
+  }), 1200 * resumeAttempts);
+}
+
 btn.onclick = async () => {
-  if (pc) { await hangup(); return; }
+  if (pc || stream) { await hangup(); return; }
   btn.disabled = true;
   try {
     setStatus('Getting microphone…');
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    setStatus('Got mic…');
-    callId = [...crypto.getRandomValues(new Uint8Array(8))]
-      .map(b => b.toString(16).padStart(2, '0')).join('');
-
-    const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
-    try {
-      const c = await (await fetch('/turn-creds', { cache: 'no-store' })).json();
-      (Array.isArray(c.urls) ? c.urls : [c.urls]).forEach(u =>
-        iceServers.push({ urls: u, username: c.username, credential: c.credential }));
-    } catch (e) { console.warn('TURN creds fetch failed, STUN-only:', e); }
-    setStatus('Creating peer connection…'); pc = new RTCPeerConnection({ iceServers });
-    stream.getTracks().forEach(t => pc.addTrack(t, stream));
-    pc.ontrack = e => {
-      if (e.track.kind === 'video') {
-        remoteVideo.srcObject = e.streams[0];
-        remoteVideo.hidden = false;
-      } else {
-        remoteAudio.srcObject = e.streams[0];
-      }
-    };
-    pc.onicecandidate = e => {
-      if (e.candidate) sendSignal('ice', { candidate: e.candidate.toJSON() }).catch(()=>{});
-    };
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') setStatus('Connected — you can talk');
-      if (pc.connectionState === 'failed') setStatus('Connection failed');
-    };
-
-    setStatus('Creating offer…'); const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    setStatus('Sending offer…'); await sendSignal('offer', { sdp: offer.sdp });
-    setStatus('Ringing…');
-
-    sub = pool.subscribeMany(relayUrls,
-      [{ kinds: [1059], '#p': [myPubkey], since: Math.floor(Date.now()/1000) - 5 }],
-      { onevent(ev) {
-          let sig;
-          try { sig = decryptSignal(ev); } catch { return; }
-          if (sig.call_id !== callId) return;
-          if (sig.type === 'answer') {
-            pc.setRemoteDescription({ type: 'answer', sdp: sig.sdp }).catch(()=>{});
-          } else if (sig.type === 'ice' && sig.candidate) {
-            pc.addIceCandidate(new RTCIceCandidate(sig.candidate)).catch(()=>{});
-          } else if (sig.type === 'hangup') {
-            cleanup(); setStatus('Call ended');
-          }
-        }});
-
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    hungUp = false; sessionId = null; resumeAttempts = 0;
+    subscribeSignals();
+    await openPeer(false);
     btn.disabled = false;
     btn.textContent = '📴 Hang up';
     btn.classList.add('hangup');
@@ -142,10 +187,11 @@ async function hangup() {
 function cleanup() {
   sub?.close(); sub = null;
   pc?.close(); pc = null;
+  stream?.getTracks().forEach(t => t.stop()); stream = null;
   remoteVideo.srcObject = null; remoteVideo.hidden = true;
   btn.textContent = '📞 Call';
   btn.classList.remove('hangup');
-  hungUp = false;
+  hungUp = false; sessionId = null; resumeAttempts = 0;
 }
 window.addEventListener('beforeunload', () => { if (pc) sendSignal('hangup', { reason: 'page close' }).catch(()=>{}); });
 </script>
