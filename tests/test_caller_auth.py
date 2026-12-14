@@ -238,6 +238,39 @@ async def test_signal_for_unbound_call_is_refused():
     assert ep.refusal_counts[auth.NO_BINDING] == 1
 
 
+async def test_ice_before_offer_is_counted_but_not_terminally_refused():
+    """Trickle-ICE race (live browser proof, §7A): a browser starts
+    gathering and emits ICE candidates the moment setLocalDescription
+    returns, while its offer is still in flight to the relay. That ICE
+    can legitimately reach the endpoint BEFORE the offer. It must be
+    dropped and counted (no binding created, no candidate applied),
+    but it must NOT draw a terminal `refused:no_binding` hangup: the
+    caller page treats any refusal hangup as final and abandons a call
+    whose offer is about to be answered. The same caller's offer right
+    after must be answered normally.
+    """
+    callee = Identity(secrets.token_bytes(32))
+    caller = Identity(secrets.token_bytes(32))
+    ep, published = _endpoint(callee)
+    caller_pc, sdp = await _offer_sdp()
+    try:
+        cand = {"candidate": "candidate:1 1 udp 2130706431 10.0.0.9 5000 typ host",
+                "sdpMid": "0", "sdpMLineIndex": 0}
+        await ep._handle_event(build_ice(caller, _pub(callee), CALL_3, cand))
+        assert ep.refusal_counts[auth.NO_BINDING] == 1
+        assert _refusals(published, caller, CALL_3) == []   # nothing sent back
+        assert CALL_3 not in ep.peer_connections
+        assert CALL_3 not in ep.callers
+        # the offer that was already in flight is answered as usual
+        await ep._handle_event(build_offer(caller, _pub(callee), sdp, CALL_3))
+        assert ep.callers[CALL_3] == caller.pubkey_hex
+        assert len([s for s in _signals(published, caller, CALL_3)
+                    if s.type is SignalType.ANSWER]) == 1
+    finally:
+        await ep._close_call(CALL_3, reason="test")
+        await caller_pc.close()
+
+
 async def test_second_offer_from_other_pubkey_cannot_steal_the_call():
     callee = Identity(secrets.token_bytes(32))
     caller = Identity(secrets.token_bytes(32))

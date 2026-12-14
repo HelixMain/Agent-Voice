@@ -374,7 +374,7 @@ class VoiceEndpoint:
         self._running = False
 
     async def _refuse(self, call_id: str, caller_pubkey: bytes | None,
-                      code: str, detail: str = "") -> None:
+                      code: str, detail: str = "", notify: bool = True) -> None:
         """Refuse a call/signal, structured and countable.
 
         Order matters for the promise we make: no media object exists yet
@@ -394,6 +394,13 @@ class VoiceEndpoint:
         who = caller_pubkey.hex()[:12] + "..." if caller_pubkey else "unknown sender"
         log.warning("refused call %s... from %s: %s%s", call_id[:8], who, code,
                     f" ({detail})" if detail else "")
+        if not notify:
+            # Counted and logged locally only. Used for pre-offer ICE: a
+            # browser trickles candidates while its offer is still in
+            # flight, so early ICE is a race, not a refusal-worthy act -
+            # and a terminal refusal hangup would make the caller page
+            # abandon a call that is about to be answered.
+            return
         if caller_pubkey is None or not HAS_VERIFIED_PARSER:
             return
         try:
@@ -516,9 +523,13 @@ class VoiceEndpoint:
         else:
             bound = self.callers.get(sig.call_id)
             if bound is None:
+                # Pre-offer ICE is dropped silently (counted, candidate not
+                # applied, no binding created); every other unbound signal
+                # still gets the named refusal. See _refuse(notify=False).
                 await self._refuse(sig.call_id, caller_pubkey,
                                    auth.NO_BINDING,
-                                   f"{sig.type.value} without a verified offer")
+                                   f"{sig.type.value} without a verified offer",
+                                   notify=sig.type is not SignalType.ICE)
                 return
             if bound != sender_hex:
                 await self._refuse(sig.call_id, caller_pubkey,
