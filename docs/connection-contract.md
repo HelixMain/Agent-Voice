@@ -69,7 +69,15 @@ silently; any change is a recorded decision in this repo.
 
 - `AGENT_VOICE_ICE_SERVERS` — ICE server URL list for WebRTC
 - `AGENT_VOICE_VIDEO` — `off` (default) | `test` | `camera` | `avatar`
-- `AGENT_VOICE_AVATAR_SOURCE` — `module:attribute` frame-source spec
+- `AGENT_VOICE_AVATAR_SOURCE` — `module:attribute` frame-source spec. Two
+  factory shapes are accepted, told apart by signature: zero-argument
+  (`sid_render_adapters.delivery:source_from_env`, a rendered clip served by
+  SID under `sid-render/delivery/1`) or one genome argument
+  (`sid_character_engine:make_avatar_frame_source`, genome bound from the
+  call's CARD). Any source must expose
+  `next_frame(width, height, pts, fps) -> (H, W, 3) uint8 RGB`
+- `SID_CLIP_URL`, `SID_CLIP_TOKEN` — read by SID's own source (not by
+  agent-voice): the loopback clip URL and its per-clip bearer token
 - `AGENT_VOICE_BACKEND` — agent backend selector (`echo` for tests)
 - `AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`,
   `AGENT_VOICE_MOONSHINE_ARCH`, `AGENT_VOICE_SILENCE_RMS`,

@@ -207,6 +207,35 @@ def genome_from_card(card) -> dict | None:
     return genome
 
 
+def _call_source_factory(factory, card):
+    """Build a frame source from a factory reference (module:attribute).
+
+    Two shapes are supported, and they are told apart by the signature, not
+    by trial and error:
+
+    * zero required arguments - a source already configured elsewhere, e.g.
+      SID's ``sid_render_adapters.delivery:source_from_env``, which reads
+      ``SID_CLIP_URL`` + ``SID_CLIP_TOKEN`` for the rendered clip it serves on
+      loopback (contract ``sid-render/delivery/1``);
+    * one required argument - a genome factory such as
+      ``sid_character_engine:make_avatar_frame_source``; the genome is bound
+      here from the call's CARD, never from a second identity source.
+
+    A factory that fails (missing env, unavailable renderer) raises with its
+    own reason; the caller turns that into the logged audio-only blocker.
+    """
+    import inspect
+    try:
+        required = [p for p in inspect.signature(factory).parameters.values()
+                    if p.default is p.empty
+                    and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    except (TypeError, ValueError):
+        required = None
+    if required is not None and not required:
+        return factory()
+    return _bind_factory(factory, card)
+
+
 def _bind_factory(factory, card):
     """Bind a genome factory (e.g. SID make_avatar_frame_source) caller-side."""
     genome = genome_from_card(card)
@@ -234,9 +263,10 @@ def _resolve_avatar_source(card=None):
             if _inspect.isclass(obj):
                 obj = obj()
             elif _inspect.isfunction(obj):
-                # Factory (e.g. sid_character_engine:make_avatar_frame_source):
-                # genome is bound caller-side from the CARD, not from env.
-                obj = _bind_factory(obj, card)
+                # Factory: zero-arg (SID sid-render/delivery/1 source_from_env,
+                # env-configured clip) or genome-arg (sid-character-engine
+                # placeholder, genome bound caller-side from the CARD).
+                obj = _call_source_factory(obj, card)
         except RuntimeError:
             raise
         except Exception as e:
