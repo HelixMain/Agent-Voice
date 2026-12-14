@@ -28,9 +28,10 @@ inside the record.
 
 Invite tokens (`helix.invite-token/1`) are defined here too, with `purpose`
 inside the signed body so a binding signature can never be replayed as an
-invite or the reverse. **No authorisation behaviour is wired to them yet**:
-building and verifying a token is all this module does; call admission is a
-separate, still-open decision.
+invite or the reverse. Building and verifying a token lives here; the door
+that decides whether a verified caller may open a call given a token lives in
+`invite_gate.py` (see `docs/invite-gate.md`). Token issuance for customers
+remains OMO's job: nothing here mints tokens for anyone but local tests.
 """
 from __future__ import annotations
 
@@ -61,6 +62,8 @@ BINDING_REQUIRED = frozenset({
 
 SID_ID_RE = re.compile(r"^sid_[a-z0-9][a-z0-9-]*$")
 CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$")
+# A token id is the replay-ledger key: bounded, one spelling, no whitespace.
+TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 BARE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 ED_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SIG_RE = re.compile(r"^[0-9a-f]{128}$")
@@ -292,9 +295,16 @@ def load_identity_key(path: str | None = None, company: str | None = None,
                            f"{path} is accessible beyond its owner (mode "
                            f"{stat.S_IMODE(st.st_mode):04o}); refusing to use it")
     with open(path, "rb") as fh:
-        raw = fh.read().strip()
-    if re.fullmatch(rb"[0-9a-fA-F]{64}", raw):
-        raw = bytes.fromhex(raw.decode())
+        raw = fh.read()
+    # Accept 64 hex (text, optional trailing newline) or exactly 32 raw bytes.
+    # Do NOT blanket-strip the bytes: a random seed can legitimately begin or
+    # end with a whitespace byte (0x20, 0x0a...), and stripping it would load a
+    # different key and refuse the real one.
+    hex_text = raw.strip()
+    if re.fullmatch(rb"[0-9a-fA-F]{64}", hex_text):
+        raw = bytes.fromhex(hex_text.decode())
+    elif len(raw) == 33 and raw[-1:] in (b"\n", b"\r"):
+        raw = raw[:-1]
     if len(raw) != 32:
         raise BindingError("identity_key_format",
                            f"{path} is not a 32-byte Ed25519 seed")
@@ -519,7 +529,7 @@ def newest_record(records: list[dict]) -> dict | None:
 
 @dataclasses.dataclass
 class InviteClaims:
-    """What a verified invite token asserts. Nothing acts on it yet."""
+    """What a verified invite token asserts (the invite gate acts on this)."""
     token_id: str
     purpose: str
     sid_id: str
@@ -546,6 +556,11 @@ def build_invite_token(*, token_id: str, purpose: str, sid_id: str,
     """
     if purpose != INVITE_PURPOSE_CALL:
         raise BindingError("purpose", f"unknown invite purpose {purpose!r}")
+    if not isinstance(token_id, str) or not TOKEN_ID_RE.match(token_id):
+        raise BindingError("token_id",
+                           "expected 1..128 chars of [A-Za-z0-9_.:-]")
+    if not isinstance(card_id, str) or not CARD_ID_RE.match(card_id):
+        raise BindingError("card_id", f"not a card id: {card_id!r}")
     issued = unix_seconds() if issued_at is None else int(issued_at)
     if expires_at is None:
         expires_at = issued + max(1, int(ttl_seconds))
@@ -591,8 +606,15 @@ def verify_invite_token(token: Any, *, signer_pubkey_hex: str,
     if token.get("purpose") != purpose:
         raise BindingError("purpose",
                            f"purpose {token.get('purpose')!r} is not {purpose!r}")
+    if not isinstance(token["token_id"], str) or not TOKEN_ID_RE.match(token["token_id"]):
+        raise BindingError("token_id",
+                           "expected 1..128 chars of [A-Za-z0-9_.:-]")
     if not isinstance(token["card_id"], str) or not CARD_ID_RE.match(token["card_id"]):
         raise BindingError("card_id", f"not a card id: {token['card_id']!r}")
+    if "card_hash" in token and (
+            not isinstance(token["card_hash"], str)
+            or not BARE_HASH_RE.match(token["card_hash"])):
+        raise BindingError("card_hash", "must be bare lowercase 64-hex")
     if not isinstance(token["sid_id"], str) or not SID_ID_RE.match(token["sid_id"]):
         raise BindingError("sid_id", f"not sid_<slug>: {token['sid_id']!r}")
     if not isinstance(token["acting_hash"], str) or not BARE_HASH_RE.match(token["acting_hash"]):
@@ -616,7 +638,15 @@ def verify_invite_token(token: Any, *, signer_pubkey_hex: str,
     expires = _parse_unix(token["expires_at"], "expires_at")
     if expires <= issued:
         raise BindingError("expires_at", "not after issued_at")
-    if _now_unix(now) >= expires:
+    now_s = _now_unix(now)
+    # A token minted in the future is not valid yet. The same 300s skew as a
+    # binding record: an honest clock can be a little ahead, never five
+    # minutes of it.
+    if issued - now_s > MAX_CLOCK_SKEW_SECONDS:
+        raise BindingError("not_yet_valid",
+                           f"issued_at {issued} is ahead of the reader "
+                           f"({rfc3339(issued)})")
+    if now_s >= expires:
         raise BindingError("expired", f"expired at {expires} ({rfc3339(expires)})")
     return InviteClaims(token_id=token["token_id"], purpose=token["purpose"],
                         sid_id=token["sid_id"], card_id=token["card_id"],

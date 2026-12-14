@@ -28,10 +28,33 @@
 import { generateSecretKey, getPublicKey, finalizeEvent, nip19, nip44, SimplePool } from 'nostr-tools';
 
 const params = new URLSearchParams(location.search);
+const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
 const agentNpub = params.get('npub');
 const relayUrls = (params.get('relay') || 'wss://relay.damus.io').split(',');
 const bizName = params.get('name') || 'AI Front Desk';
 document.getElementById('bizName').textContent = bizName;
+
+// Invite token (?invite= or #invite=<base64url JSON>): authorisation for this
+// call. It is sent beside the offer; the agent refuses a verified caller
+// without one when its invite gate is on. Issuance is the business's job
+// (OMO), never the page. The fragment form keeps the token out of the
+// Referer header and most server logs; the query form is accepted for tools.
+const inviteParam = params.get('invite') || hashParams.get('invite');
+let inviteToken = null;
+if (inviteParam) {
+  try {
+    if (inviteParam.trim().startsWith('{')) {
+      inviteToken = JSON.parse(inviteParam);
+    } else {
+      const b64 = inviteParam.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - b64.length % 4) % 4);
+      inviteToken = JSON.parse(new TextDecoder().decode(
+        Uint8Array.from(atob(padded), c => c.charCodeAt(0))));
+    }
+  } catch (e) {
+    inviteToken = null;
+  }
+}
 
 const status = document.getElementById('status');
 const btn = document.getElementById('callBtn');
@@ -83,6 +106,18 @@ const REFUSAL_TEXT = {
   card_unbound: 'The agent is not ready to take calls yet.',
   binding_unknown: 'The agent could not confirm its business identity.',
   session_other_caller: 'That session belongs to another caller.',
+  invite_absent: 'This call needs an invitation link.',
+  invite_malformed: 'That invitation link is not readable.',
+  invite_invalid_signature: 'That invitation is not valid.',
+  invite_expired: 'That invitation has expired. Ask for a new link.',
+  invite_not_yet_valid: 'That invitation is not active yet.',
+  invite_wrong_purpose: 'That invitation is for something else.',
+  invite_unpinned_signer: 'The agent cannot verify who issued that invitation.',
+  invite_replayed: 'That invitation was already used. Ask for a new link.',
+  invite_wrong_sid: 'That invitation is for a different agent.',
+  invite_wrong_card: 'That invitation is for a different business.',
+  invite_wrong_acting_hash: 'That invitation is for a different version of this business.',
+  invite_ledger_full: 'The agent is too busy to check invitations. Try again.',
 };
 function refusalText(code) {
   return REFUSAL_TEXT[code] || ('Call refused by the agent (' + code + ').');
@@ -162,6 +197,7 @@ async function openPeer(resuming) {
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
   const extra = { sdp: offer.sdp };
+  if (inviteToken) extra.invite = inviteToken;
   if (resuming && sessionId) extra.reason = 'resume:' + sessionId;
   setStatus(resuming ? 'Reconnecting…' : 'Ringing…');
   await sendSignal('offer', extra);

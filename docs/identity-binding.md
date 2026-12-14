@@ -2,8 +2,9 @@
 
 **Takeaway:** the kind:0 metadata still carries the human fields, and now also
 carries the canonical signed `record` (`helix.agent-identity-binding/1`) that
-the mesh and telephone doors can verify byte-for-byte. Invite tokens are
-defined (`helix.invite-token/1`) but nothing acts on them yet.
+the mesh and telephone doors can verify byte-for-byte. Invite tokens
+(`helix.invite-token/1`) are defined here and enforced at the browser door
+when `AGENT_VOICE_REQUIRE_INVITE=1` (see `docs/invite-gate.md`).
 
 Contract: OMO `agent-os/contracts/agent-identity-binding.{json,md}`, drafted
 at `9cf5108` and amended at `f54d536` (integer unix timestamps, key object for
@@ -111,7 +112,8 @@ downgraded to the weaker pre-contract carrier.
 
 ## Invite tokens (`helix.invite-token/1`, D7)
 
-Defined, tested, and deliberately **not wired to call admission**:
+Defined and tested here; enforced at the browser door by
+`src/agent_voice/invite_gate.py` (see `docs/invite-gate.md`):
 
 ```
 {schema:"helix.invite-token/1", token_id, purpose:"agent-voice-call",
@@ -124,8 +126,10 @@ Defined, tested, and deliberately **not wired to call admission**:
 - Signed by the same company identity key; expiry is mandatory (no
   "valid forever" invite); timestamps and the signer field follow the same
   amended shapes as a binding record.
-- A caller presenting a token has **no effect today**: the allow-list
-  behaviour is a separate, open decision.
+- With `AGENT_VOICE_REQUIRE_INVITE=1`, a verified caller presenting no valid
+  token gets no answer, media, session or binding row. Default is **off**
+  until OMO issues tokens; the gate and its honest limits are in
+  `docs/invite-gate.md`.
 
 ## Open items for Bino
 
@@ -134,8 +138,8 @@ Defined, tested, and deliberately **not wired to call admission**:
 2. Decide when `legacy` becomes refused by default (today it needs
    `AGENT_VOICE_REQUIRE_ACTING_HASH=1`); a phase-out date must be a recorded
    decision, not a silent default.
-3. Invite-token allow-list behaviour: which failure is a refusal vs a
-   fallback, and whether a token replaces or supplements per-signal sender
-   verification.
+3. Invite issuance for customers and a revocation list: OMO's job. This repo
+   only mints local test tokens (`tools/mint_invite.py`) and verifies at the
+   door; replay is refused in-process only (no durable ledger yet).
 4. Mesh and telephone doors need the same `record` published (their diffs
    D2/D3); this repo cannot check or change them.

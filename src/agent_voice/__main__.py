@@ -252,6 +252,7 @@ async def _main() -> int:
 
     from agent_phone import Identity
     from .endpoint import HAS_AIORTC, HAS_SIGNALING, VoiceEndpoint
+    from . import identity_binding as idb
 
     if not HAS_SIGNALING:
         print("agent-phone + minipae required — see requirements.txt", file=sys.stderr)
@@ -287,12 +288,35 @@ async def _main() -> int:
     session_context = None
     card_memory = None
     binding_state = None
+    _pin = None
+    _sid_id = None
     if card:
         from . import caller_auth as auth
         from .session_context import resolve_session_context
         session_context = resolve_session_context(
             card, npub=identity.npub, pubkey_hex=identity.pubkey_hex)
         log.info("session context: %s", session_context.as_log_line())
+        # Which identity key is pinned for this company, and which SID the
+        # canonical record / invite token names. Loaded once here because the
+        # kind:0 binding record and the invite gate must pin the SAME key.
+        _company = (os.environ.get(idb.COMPANY_ENV, "").strip()
+                    or str(card.get("organization_id") or card.get("organizationId") or "")
+                    or None)
+        try:
+            _identity_key = idb.load_identity_key(company=_company)
+            _pin = idb.public_hex(_identity_key) if _identity_key is not None else None
+        except idb.BindingError as e:
+            print(f"company identity key unusable: {e} — refusing to start "
+                  "(fail closed)", file=sys.stderr)
+            return 2
+        _sid_id = idb.sid_id_from_card(card) or \
+            (os.environ.get("AGENT_VOICE_SID_ID", "").strip() or None)
+        if _sid_id:
+            try:
+                _sid_id = idb.normalize_sid_id(_sid_id)
+            except idb.BindingError as e:
+                print(f"AGENT_VOICE_SID_ID unusable: {e}", file=sys.stderr)
+                return 2
         _require_hash = auth._flag(auth.REQUIRE_HASH_ENV)
         if not session_context.policy_ok(_require_hash):
             print("AGENT_VOICE_REQUIRE_ACTING_HASH=1 but the loaded card "
@@ -317,28 +341,6 @@ async def _main() -> int:
                         "checked (identity rule: binding_off). Per-signal caller "
                         "identity is still verified.")
         else:
-            # Which identity key is pinned for this company, and which SID
-            # the canonical record should name. No key provisioned means no
-            # record can be published or verified here (logged, not fatal).
-            from . import identity_binding as idb
-            _company = (os.environ.get(idb.COMPANY_ENV, "").strip()
-                        or str(card.get("organization_id") or card.get("organizationId") or "")
-                        or None)
-            try:
-                _identity_key = idb.load_identity_key(company=_company)
-                _pin = idb.public_hex(_identity_key) if _identity_key is not None else None
-            except idb.BindingError as e:
-                print(f"company identity key unusable: {e} — refusing to start "
-                      "(fail closed)", file=sys.stderr)
-                return 2
-            _sid_id = idb.sid_id_from_card(card) or \
-                (os.environ.get("AGENT_VOICE_SID_ID", "").strip() or None)
-            if _sid_id:
-                try:
-                    _sid_id = idb.normalize_sid_id(_sid_id)
-                except idb.BindingError as e:
-                    print(f"AGENT_VOICE_SID_ID unusable: {e}", file=sys.stderr)
-                    return 2
             log.info("identity binding: sid=%s pinned_signer=%s",
                      _sid_id or "(none)",
                      (_pin[:16] + "...") if _pin else "(no identity key, "
@@ -388,6 +390,57 @@ async def _main() -> int:
         else:
             log.warning("card has no id/organization_id — per-card memory disabled")
 
+    # Invite gate: authorisation on top of authentication. Default off (see
+    # invite_gate.py for why: OMO owns issuance and no customer token path
+    # exists yet); when on, every fresh offer needs a valid single-use token
+    # before any media, session or greeting exists.
+    from . import invite_gate as invite_mod
+    _gate_required, _gate_error = invite_mod.gate_required(relays)
+    if _gate_error:
+        print(f"{_gate_error} — refusing to start (fail closed)",
+              file=sys.stderr)
+        return 2
+    if _gate_required:
+        _missing = []
+        if session_context is None or not session_context.card_id:
+            _missing.append("a loaded card with an id")
+        if not _sid_id:
+            _missing.append("a SID id (card sid_id or AGENT_VOICE_SID_ID)")
+        if session_context is None or not session_context.acting_hash:
+            _missing.append("a card acting_hash")
+        if not _pin:
+            _missing.append("HELIX_IDENTITY_KEY (the pinned company signer)")
+        if _missing:
+            print(f"{invite_mod.REQUIRE_ENV}=1 needs {', '.join(_missing)} — "
+                  "refusing to start (fail closed)", file=sys.stderr)
+            return 2
+        try:
+            invite_gate = invite_mod.InviteGate(
+                pinned_signer_hex=_pin,
+                identity=invite_mod.InviteIdentity(
+                    sid_id=_sid_id,
+                    card_id=session_context.card_id,
+                    acting_hash=session_context.acting_hash),
+                required=True)
+        except idb.BindingError as e:
+            print(f"invite gate unusable: {e} — refusing to start (fail "
+                  "closed)", file=sys.stderr)
+            return 2
+        log.info("invite gate ON: sid=%s card=%s pinned_signer=%s... "
+                 "(single-use, in-process replay ledger)",
+                 _sid_id, session_context.card_id, _pin[:16])
+    else:
+        invite_gate = invite_mod.InviteGate(pinned_signer_hex=_pin or "",
+                                            required=False)
+        if invite_mod.invite_required():
+            log.warning("%s is set but the gate is off by the loopback-only "
+                        "off switch; any verified caller may open a call.",
+                        invite_mod.REQUIRE_ENV)
+        else:
+            log.warning("%s unset: any verified caller may open a call "
+                        "(authentication only, no authorisation). Set it to 1 "
+                        "once invites are issued.", invite_mod.REQUIRE_ENV)
+
     # Pre-warm STT + TTS so the FIRST call is not the one paying the model load.
     # Both are process-global caches, so this is a one-time startup cost.
     try:
@@ -406,7 +459,7 @@ async def _main() -> int:
     ep = VoiceEndpoint(identity, relays, seckey=identity.seckey,
                        card=card, agent_backend=backend,
                        card_memory=card_memory, session_context=session_context,
-                       binding_state=binding_state)
+                       binding_state=binding_state, invite_gate=invite_gate)
 
     http_port_env = os.environ.get("AGENT_VOICE_HTTP_PORT", "").strip()
     _bridge_on, _bridge_why = _http_bridge_decision(http_port_env)

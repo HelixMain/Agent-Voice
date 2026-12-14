@@ -33,18 +33,20 @@ except ImportError:
     log.warning("agent-phone/minipae not installed; signaling disabled")
 
 try:
-    # P0-1: authenticated-sender parser. VerifiedSignal carries the seal
-    # signer (nip17-seal) or direct wrap signer (legacy-direct) - never
-    # the throwaway outer wrap key of a 3-layer gift wrap. If this API is
-    # unavailable we fail closed in _handle_event (never guess caller
-    # from event["pubkey"]).
-    from agent_phone import parse_signal_verified
-    from agent_phone.signaling import build_signal_wrap
+    # P0-1: authenticated-sender parser. `unwrap_gift_wrap_verified` returns
+    # the seal signer (nip17-seal) or direct wrap signer (legacy-direct) -
+    # never the throwaway outer wrap key of a 3-layer gift wrap - together
+    # with the decrypted plaintext, so one decrypt gives both the signal and
+    # an invite token riding beside it. If this API is unavailable we fail
+    # closed in _handle_event (never guess caller from event["pubkey"]).
+    from agent_phone import unwrap_gift_wrap_verified
+    from agent_phone.signaling import Signal, build_signal_wrap
     HAS_VERIFIED_PARSER = True
 except ImportError:
-    parse_signal_verified = None  # type: ignore[assignment]
+    unwrap_gift_wrap_verified = None  # type: ignore[assignment]
+    Signal = None  # type: ignore[assignment]
     HAS_VERIFIED_PARSER = False
-    log.warning("agent-phone parse_signal_verified unavailable; "
+    log.warning("agent-phone unwrap_gift_wrap_verified unavailable; "
                 "signalling will fail closed (no sender routing)")
 
 try:
@@ -130,6 +132,10 @@ class SessionRecord:
     # call_id is new. caller_pubkey is the verified seal signer bytes.
     caller_pubkey: bytes | None = None
     identity_rule: str = ""     # "binding_verified" | "nostr_only" | "binding_off"
+    # True when this session was opened with a valid invite token. A resume
+    # from the same verified caller of an admitted session needs no second
+    # token (a single-use token must not make reconnection impossible).
+    invite_admitted: bool = False
 
     HISTORY_LIMIT = 20
 
@@ -305,7 +311,8 @@ class VoiceEndpoint:
                  card: dict | None = None, agent_backend: str = "deepseek",
                  agent_system: str | None = None,
                  card_memory=None, session_context=None,
-                 binding_state: str | None = None):
+                 binding_state: str | None = None,
+                 invite_gate=None):
         if not HAS_SIGNALING:
             raise RuntimeError("agent-phone + minipae are required")
         if not HAS_AIORTC:
@@ -340,6 +347,13 @@ class VoiceEndpoint:
         # result from card_binding.binding_state: verified|mismatch|absent|
         # unreachable|None (not checked).
         self.binding_state = binding_state
+        # Authorisation gate for the browser door (invite tokens). None or a
+        # gate with required=False keeps today's behaviour: sender identity
+        # is verified per signal, but any verified caller may open a call.
+        self.invite_gate = invite_gate
+        log.info("invite gate: %s", "required"
+                 if getattr(invite_gate, "required", False)
+                 else "off (any verified caller may open a call)")
         # An explicit binding_state means a hash existed to be checked, even
         # when the caller passed the card without a session context.
         self.identity_verdict = auth.verdict(
@@ -420,7 +434,7 @@ class VoiceEndpoint:
         """Decrypt one gift-wrap and dispatch by signal type.
 
         Routing is by the AUTHENTICATED inner sender (audit P0-1):
-        parse_signal_verified returns the kind:13 seal signer for proper
+        `unwrap_gift_wrap_verified` returns the kind:13 seal signer for proper
         NIP-17 (layer "nip17-seal", rumor author cross-checked against
         the seal inside agent-phone) or the direct signer for legacy
         one-layer wraps. The outer kind:1059 event["pubkey"] is a
@@ -429,14 +443,15 @@ class VoiceEndpoint:
         the same verified sender or they are dropped. With no verified
         parser available, fail closed: drop every event.
         """
-        if not HAS_VERIFIED_PARSER or parse_signal_verified is None:
+        if not HAS_VERIFIED_PARSER or unwrap_gift_wrap_verified is None:
             self.refusal_counts[auth.UNVERIFIED_SENDER] = \
                 self.refusal_counts.get(auth.UNVERIFIED_SENDER, 0) + 1
-            log.warning("dropping event fail-closed: parse_signal_verified "
+            log.warning("dropping event fail-closed: unwrap_gift_wrap_verified "
                         "unavailable (agent-phone too old for P0-1 routing)")
             return
         try:
-            verified = parse_signal_verified(event, self.identity)
+            unwrapped = unwrap_gift_wrap_verified(event, self.identity)
+            sig = Signal.from_json(unwrapped.plaintext)
         except ValueError as e:
             # BIP-340 over the gift-wrap/seal chain failed, the wrap was not
             # addressed to us, or the rumor author does not match the seal.
@@ -445,13 +460,20 @@ class VoiceEndpoint:
                 self.refusal_counts.get(auth.UNVERIFIED_SENDER, 0) + 1
             log.warning(f"refused unverified signal: {e}")
             return
-        sig = verified.signal
-        sender_hex = getattr(verified, "sender_pubkey_hex", "") or verified.sender_pubkey.hex()
-        layer = getattr(verified, "layer", "")
+        sender_hex = unwrapped.sender_pubkey_hex
+        layer = unwrapped.layer
+        caller_pubkey = unwrapped.sender_pubkey
+        # One decrypt gives the signal and anything riding beside it: the
+        # invite token is an extra key in the same plaintext object, which
+        # Signal.from_json intentionally does not keep.
+        try:
+            invite_payload = json.loads(unwrapped.plaintext).get("invite")
+        except (ValueError, AttributeError):
+            invite_payload = None
 
         if layer == "legacy-direct":
             if not _legacy_onelayer_authorized():
-                await self._refuse(sig.call_id, verified.sender_pubkey,
+                await self._refuse(sig.call_id, caller_pubkey,
                                    auth.LEGACY_WRAP,
                                    f"one-layer wraps rejected (phase-out "
                                    f"{LEGACY_ONELAYER_PHASEOUT})")
@@ -465,33 +487,55 @@ class VoiceEndpoint:
         # same pubkey - answer, ICE, hangup and resume alike. A different
         # pubkey is refused by code, not silently dropped, and never reaches
         # a peer connection, an ICE candidate or a session record.
+        invite_admitted = False
         if sig.type is SignalType.OFFER:
             bound = self.callers.get(sig.call_id)
             if bound is not None and bound != sender_hex:
-                await self._refuse(sig.call_id, verified.sender_pubkey,
+                await self._refuse(sig.call_id, caller_pubkey,
                                    auth.WRONG_SENDER,
                                    f"call bound to {bound[:12]}...")
                 return
+            # AUTHORISATION (not authentication): a verified npub with no
+            # valid invite gets no answer, no peer connection, no session,
+            # no greeting and no caller-binding row. The check runs BEFORE
+            # self.callers is written, so a refusal leaves nothing behind.
+            # A resume from the same verified caller of a session already
+            # admitted with an invite is exempt: a single-use token must not
+            # make reconnect recovery impossible.
+            own_resume = self._resume_own_session(sig, sender_hex, caller_pubkey)
+            if getattr(self.invite_gate, "required", False) and not own_resume:
+                decision = self.invite_gate.admit(invite_payload)
+                if not decision.allow:
+                    await self._refuse(sig.call_id, caller_pubkey,
+                                       decision.code, decision.detail)
+                    return
+                invite_admitted = True
+            elif own_resume:
+                invite_admitted = True
             self.callers[sig.call_id] = sender_hex
         else:
             bound = self.callers.get(sig.call_id)
             if bound is None:
-                await self._refuse(sig.call_id, verified.sender_pubkey,
+                await self._refuse(sig.call_id, caller_pubkey,
                                    auth.NO_BINDING,
                                    f"{sig.type.value} without a verified offer")
                 return
             if bound != sender_hex:
-                await self._refuse(sig.call_id, verified.sender_pubkey,
+                await self._refuse(sig.call_id, caller_pubkey,
                                    auth.WRONG_SENDER,
                                    f"call bound to {bound[:12]}...")
                 return
 
-        caller_pubkey = verified.sender_pubkey
         log.info(f"signal {sig.type.value} for call {sig.call_id[:8]}... "
                  f"from verified sender {sender_hex[:12]}... (layer={layer})")
 
         if sig.type is SignalType.OFFER:
-            await self._answer_offer(sig, caller_pubkey, sender_hex)
+            if invite_admitted:
+                await self._answer_offer(sig, caller_pubkey, sender_hex,
+                                         invite_admitted=True)
+            else:
+                # Keep the three-argument call shape for gate-off/old callers.
+                await self._answer_offer(sig, caller_pubkey, sender_hex)
         elif sig.type is SignalType.HANGUP:
             await self._close_call(sig.call_id, reason=sig.reason or "")
         elif sig.type is SignalType.ICE:
@@ -501,7 +545,8 @@ class VoiceEndpoint:
         # refused above (wrong_sender / no_binding) before reaching here.
 
     async def _answer_offer(self, sig, caller_pubkey: bytes,
-                            sender_hex: str = "") -> None:
+                            sender_hex: str = "",
+                            invite_admitted: bool = False) -> None:
         """Set up WebRTC for an offer, resuming a held session when asked.
 
         A fresh offer with reason='resume:<session_id>' from the SAME verified
@@ -535,7 +580,8 @@ class VoiceEndpoint:
                 session_id=secrets.token_hex(8),
                 caller_hex=sender_hex,
                 card=dict(self.card or {}),
-                created_at=time.time(), last_seen=time.time())
+                created_at=time.time(), last_seen=time.time(),
+                invite_admitted=invite_admitted)
             self.session_records[record.session_id] = record
             log.info("session %s created for call %s...",
                      record.session_id, sig.call_id[:8])
@@ -742,6 +788,30 @@ class VoiceEndpoint:
             return
         if state in ("failed", "closed", "disconnected"):
             await self._session_lost(call_id, state)
+
+    def _resume_own_session(self, sig, sender_hex: str,
+                            caller_pubkey: bytes | None = None) -> bool:
+        """True when this offer resumes a session this caller already opened.
+
+        Read-only check used by the invite gate: an already-admitted session
+        may reconnect with the same verified identity without spending a
+        second single-use token. `_resume_session` still re-checks and applies
+        the resume; this only decides whether a fresh token is required.
+        """
+        sid = _resume_target(getattr(sig, "reason", None))
+        if sid is None:
+            return False
+        record = self.session_records.get(sid)
+        if record is None or record.finished or not record.in_grace:
+            return False
+        if not record.invite_admitted:
+            return False
+        if record.caller_hex != sender_hex:
+            return False
+        if (record.caller_pubkey is not None and caller_pubkey is not None
+                and record.caller_pubkey != caller_pubkey):
+            return False
+        return True
 
     async def _resume_session(self, sig, sender_hex: str,
                               caller_pubkey: bytes | None = None

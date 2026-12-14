@@ -105,14 +105,17 @@ kept in `endpoint.refusals` for inspection.
   public relay. Per-signal caller identity is still verified.
 - `AGENT_VOICE_REQUIRE_ACTING_HASH=1` — refuse calls when the CARD has no
   `acting_hash`, or when the published binding cannot be verified.
+- `AGENT_VOICE_REQUIRE_INVITE=1` — enforce authorisation: a verified caller
+  without a valid single-use `helix.invite-token/1` is refused. Default off
+  until tokens are issued; see `docs/invite-gate.md`.
 
 ## 6. What this does not do (honest limits)
 
-- **It doesn't decide who may call.** Invite tokens (`helix.invite-token/1`)
-  are defined and tested but nothing acts on them yet (see
-  `docs/identity-binding.md`). The statement below still holds today. Any npub with a valid signature can
-  still open a fresh call and talk. That is authorization (invite token,
-  allow-list, payment), not authentication, and is a separate checklist item.
+- **It doesn't decide who may call by itself.** Caller authentication is this
+  document; **authorisation** is the invite gate (`docs/invite-gate.md`). With
+  `AGENT_VOICE_REQUIRE_INVITE=1`, a verified npub that presents no valid
+  `helix.invite-token/1` is refused. The gate defaults to off until OMO issues
+  tokens, so an unconfigured endpoint still admits any verified caller.
 - **Loopback relays** trust the local machine, so `VERIFY_BINDING=0` there is
   about developer speed, not production safety.
 - **The binding check runs at startup**, not per call: a kind:0 changed
