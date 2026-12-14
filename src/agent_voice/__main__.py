@@ -286,36 +286,64 @@ async def _main() -> int:
     # Memory read-back itself stays per-call (fresh load in endpoint).
     session_context = None
     card_memory = None
+    binding_state = None
     if card:
+        from . import caller_auth as auth
         from .session_context import resolve_session_context
         session_context = resolve_session_context(
             card, npub=identity.npub, pubkey_hex=identity.pubkey_hex)
         log.info("session context: %s", session_context.as_log_line())
-        _require_hash = os.environ.get(
-            "AGENT_VOICE_REQUIRE_ACTING_HASH", "").strip().lower() in ("1", "true", "yes")
+        _require_hash = auth._flag(auth.REQUIRE_HASH_ENV)
         if not session_context.policy_ok(_require_hash):
             print("AGENT_VOICE_REQUIRE_ACTING_HASH=1 but the loaded card "
                   "carries no acting_hash — refusing to ground calls", file=sys.stderr)
             return 2
+        # Binding verification is ON by default; the off switch is for
+        # loopback experiments only (see caller_auth.off_switch_error).
+        _off_error = auth.off_switch_error(relays)
+        if _off_error:
+            print(f"{_off_error} — refusing to start (fail closed)",
+                  file=sys.stderr)
+            return 2
+        _verify = auth.verify_binding_enabled()
         if not session_context.acting_hash_present:
-            log.warning("card carries no acting_hash — identity unverified "
-                        "(set AGENT_VOICE_REQUIRE_ACTING_HASH=1 to refuse)")
-        elif os.environ.get("AGENT_VOICE_VERIFY_BINDING", "").strip().lower() in ("1", "true", "yes"):
-            # Optional kind:0 binding check against the relays (best-effort
-            # unless acting_hash is also required).
+            log.warning("card carries no acting_hash — nothing published to bind; "
+                        "callers are still verified per signal (identity rule: "
+                        "nostr_only)%s",
+                        "" if _verify else " [binding checks off]" +
+                        (" by operator override" if _verify is False else ""))
+        elif not _verify:
+            log.warning("AGENT_VOICE_VERIFY_BINDING=0: published CARD binding not "
+                        "checked (identity rule: binding_off). Per-signal caller "
+                        "identity is still verified.")
+        else:
             try:
-                from .card_binding import verify_binding
-                _verified = await asyncio.wait_for(
-                    verify_binding(identity.pubkey_hex,
-                                   session_context.acting_hash, relays), timeout=20)
-                log.info("acting_hash binding verification: %s", _verified)
-                if not _verified and _require_hash:
-                    print("acting_hash binding not verified on any relay — refusing", file=sys.stderr)
-                    return 2
+                from .card_binding import binding_state as _binding_state
+                binding_state = await asyncio.wait_for(
+                    _binding_state(identity.pubkey_hex,
+                                   session_context.acting_hash, relays),
+                    timeout=20)
+                log.info("acting_hash binding: %s (card %s)", binding_state,
+                         session_context.card_id)
             except Exception as e:
-                log.warning("acting_hash binding verification skipped: %s", e)
+                binding_state = "unreachable"
+                log.warning("acting_hash binding check failed: %s", e)
+            if binding_state == "mismatch":
+                print("published kind:0 binding names a different acting_hash "
+                      f"than CARD {session_context.card_id} — refusing to answer "
+                      "calls (fail closed)", file=sys.stderr)
+                return 2
+            if binding_state != "verified":
                 if _require_hash:
+                    print(f"acting_hash binding {binding_state} (could not be "
+                          "verified on any relay) and "
+                          "AGENT_VOICE_REQUIRE_ACTING_HASH=1 — refusing",
+                          file=sys.stderr)
                     return 2
+                log.warning("acting_hash binding %s — callers still verified per "
+                            "signal (identity rule: nostr_only); set "
+                            "AGENT_VOICE_REQUIRE_ACTING_HASH=1 to refuse instead",
+                            binding_state)
         # Per-card memory on the context namespace. Optional — an
         # unset/unreachable substrate just means no memory, never a
         # failure to answer.
@@ -344,7 +372,8 @@ async def _main() -> int:
 
     ep = VoiceEndpoint(identity, relays, seckey=identity.seckey,
                        card=card, agent_backend=backend,
-                       card_memory=card_memory, session_context=session_context)
+                       card_memory=card_memory, session_context=session_context,
+                       binding_state=binding_state)
 
     http_port_env = os.environ.get("AGENT_VOICE_HTTP_PORT", "").strip()
     _bridge_on, _bridge_why = _http_bridge_decision(http_port_env)

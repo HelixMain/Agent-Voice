@@ -288,14 +288,18 @@ async def test_resume_from_other_sender_fails_closed(monkeypatch):
     stranger_pc, sdp2 = await _offer_sdp()
     try:
         # A stranger holding the session id must not inherit the session.
+        # Since caller authentication (§7A) the claim is refused outright:
+        # no answer, no fresh session for the stranger, held session intact.
         await ep._handle_event(
             _resume_offer(stranger, callee, sdp2, CALL_2, sid))
-        other = _session_id_from_answer(published, stranger, CALL_2)
-        assert other != sid
+        reasons = [s.reason for s in _signals(published, stranger, CALL_2)
+                   if s.type is SignalType.HANGUP]
+        assert reasons == ["refused:session_other_caller"], reasons
+        assert _answer_reason(published, stranger, CALL_2) is None
+        assert CALL_2 not in ep.peer_connections
+        assert len(ep.session_records) == 1              # only the caller's session
         assert ep.session_records[sid].caller_hex == caller.pubkey_hex
         assert ep.session_records[sid].in_grace          # untouched, still held
-        assert ep.session_records[other].caller_hex == stranger.pubkey_hex
-        await ep._close_call(CALL_2, reason="test")
         await ep._finalize_session(ep.session_records[sid], reason="test")
     finally:
         await caller_pc.close()

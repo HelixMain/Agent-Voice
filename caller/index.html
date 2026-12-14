@@ -73,6 +73,21 @@ function decryptSignal(ev) {
   return JSON.parse(nip44.v2.decrypt(ev.content, convKey));
 }
 
+// Plain language for the agent's structured refusal codes (refused:<code>).
+const REFUSAL_TEXT = {
+  unverified_sender: 'The agent could not verify this call as yours.',
+  wrong_sender: 'This call belongs to another caller.',
+  no_binding: 'That call is no longer active.',
+  legacy_wrap: 'This browser version is no longer accepted by the agent.',
+  binding_mismatch: 'The agent is not published as the business on this link.',
+  card_unbound: 'The agent is not ready to take calls yet.',
+  binding_unknown: 'The agent could not confirm its business identity.',
+  session_other_caller: 'That session belongs to another caller.',
+};
+function refusalText(code) {
+  return REFUSAL_TEXT[code] || ('Call refused by the agent (' + code + ').');
+}
+
 function newCallId() {
   return [...crypto.getRandomValues(new Uint8Array(8))]
     .map(b => b.toString(16).padStart(2, '0')).join('');
@@ -107,6 +122,14 @@ function subscribeSignals() {
         } else if (sig.type === 'ice' && sig.candidate) {
           pc.addIceCandidate(new RTCIceCandidate(sig.candidate)).catch(()=>{});
         } else if (sig.type === 'hangup') {
+          const reason = typeof sig.reason === 'string' ? sig.reason : '';
+          if (reason.startsWith('refused:')) {
+            // The agent refused this call (identity/binding rule). Stop here:
+            // reconnecting would only be refused again.
+            hungUp = true;
+            cleanup(); setStatus(refusalText(reason.slice('refused:'.length)));
+            return;
+          }
           cleanup(); setStatus('Call ended');
         }
       }});

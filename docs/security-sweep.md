@@ -68,9 +68,12 @@ Unauthenticated by design today, and named as such:
 
 ## 4. Residual risks and recommendations
 
-1. **Caller authentication** is the biggest gap: add a signed invite (the
-   QR token) so a leaked link alone is not enough. Needs a decision on the
-   key that signs invites.
+1. **Caller authentication is now enforced** on the signalling path (see
+   `docs/caller-authentication.md`): verified sender per signal, call/session
+   binding per pubkey, CARD binding on by default, structured refusals.
+   What remains is **authorization**: any npub with a valid signature can
+   still open a fresh call. A signed invite (QR token) or allow-list is the
+   open item, and it needs a decision on the key that signs invites.
 2. **Bridge token**: give `/chat` a shared secret header (`AGENT_VOICE_HTTP_TOKEN`)
    so a compromised local process cannot talk as the business.
 3. **Legacy wraps** disappear automatically on 2027-01-01; until then the

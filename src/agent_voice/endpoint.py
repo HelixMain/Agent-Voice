@@ -20,6 +20,9 @@ import time
 
 log = logging.getLogger(__name__)
 
+from . import caller_auth as auth
+from .caller_auth import REFUSAL_PREFIX
+
 try:
     from agent_phone import Identity, SignalType, parse_signal
     from agent_phone.signaling import CallSession, build_ice
@@ -122,6 +125,11 @@ class SessionRecord:
     expiry_task: object | None = None
     finished: bool = False
     greet: object | None = None  # per-peer-connection greeting closure
+    # Identity binding is part of the session, not just of the call: a
+    # resume must come from the same pubkey that opened it, even if the
+    # call_id is new. caller_pubkey is the verified seal signer bytes.
+    caller_pubkey: bytes | None = None
+    identity_rule: str = ""     # "binding_verified" | "nostr_only" | "binding_off"
 
     HISTORY_LIMIT = 20
 
@@ -138,6 +146,10 @@ class SessionRecord:
     @property
     def in_grace(self) -> bool:
         return self.grace_deadline is not None and not self.finished
+
+
+# Sentinel: this offer was refused and must not create a session/peer at all.
+_REFUSED = object()
 
 
 def _legacy_onelayer_authorized() -> bool:
@@ -292,7 +304,8 @@ class VoiceEndpoint:
                  seckey: bytes | None = None,
                  card: dict | None = None, agent_backend: str = "deepseek",
                  agent_system: str | None = None,
-                 card_memory=None, session_context=None):
+                 card_memory=None, session_context=None,
+                 binding_state: str | None = None):
         if not HAS_SIGNALING:
             raise RuntimeError("agent-phone + minipae are required")
         if not HAS_AIORTC:
@@ -321,9 +334,67 @@ class VoiceEndpoint:
         # window) and call_id -> session_id for the calls currently up.
         self.session_records: dict[str, SessionRecord] = {}
         self._call_session: dict[str, str] = {}
+        # Identity rule for this endpoint: decided once at startup from the
+        # published CARD binding, then applied to every offer before any
+        # media object exists (see _refuse). binding_state is the startup
+        # result from card_binding.binding_state: verified|mismatch|absent|
+        # unreachable|None (not checked).
+        self.binding_state = binding_state
+        # An explicit binding_state means a hash existed to be checked, even
+        # when the caller passed the card without a session context.
+        self.identity_verdict = auth.verdict(
+            binding_state,
+            has_acting_hash=bool(getattr(session_context, "acting_hash", None))
+            or binding_state in ("verified", "mismatch"),
+            verify_enabled=auth.verify_binding_enabled(),
+            require_hash=auth._flag(auth.REQUIRE_HASH_ENV))
+        log.info("caller identity rule: %s%s", self.identity_verdict.rule,
+                 f" ({self.identity_verdict.detail})"
+                 if self.identity_verdict.detail else "")
+        # Refusals are structured and countable: code -> count, plus the
+        # last few entries for inspection. No SDP, session id or card data.
+        self.refusal_counts: dict[str, int] = {}
+        self.refusals: list[dict] = []
         self.turn_reports: list[tuple[str, str, str]] = []  # (sid, user, reply) audit trail
         self.peer_connections: dict[str, RTCPeerConnection] = {}
         self._running = False
+
+    async def _refuse(self, call_id: str, caller_pubkey: bytes | None,
+                      code: str, detail: str = "") -> None:
+        """Refuse a call/signal, structured and countable.
+
+        Order matters for the promise we make: no media object exists yet
+        when this is called, so nothing is negotiated, no SDP is produced
+        and no session is created. If the sender's identity was verified we
+        can tell them why with a HANGUP carrying `reason="refused:<code>"`
+        (the same shape the one-layer browser caller already reads). With no
+        verified sender there is nobody to encrypt to, so the refusal is
+        local only: counted, logged, and never answered.
+        """
+        self.refusal_counts[code] = self.refusal_counts.get(code, 0) + 1
+        entry = {"call_id": call_id[:16], "code": code,
+                 "sender": (caller_pubkey.hex()[:16] if caller_pubkey else ""),
+                 "ts": time.time()}
+        self.refusals.append(entry)
+        del self.refusals[:-50]
+        who = caller_pubkey.hex()[:12] + "..." if caller_pubkey else "unknown sender"
+        log.warning("refused call %s... from %s: %s%s", call_id[:8], who, code,
+                    f" ({detail})" if detail else "")
+        if caller_pubkey is None or not HAS_VERIFIED_PARSER:
+            return
+        try:
+            event = build_signal_wrap(
+                self.identity, caller_pubkey,
+                json.dumps({"type": SignalType.HANGUP.value,
+                            "call_id": call_id,
+                            "reason": f"{REFUSAL_PREFIX}{code}"}))
+            await self._publish(event)
+        except Exception as e:  # a refusal that cannot be sent stays local
+            log.warning("could not send refusal %s: %s", code, e)
+
+    def _identity_allows_calls(self) -> bool:
+        """Whether this endpoint answers calls under its CARD identity rule."""
+        return self.identity_verdict.allow
 
     def _load_card_memory(self) -> dict:
         """Load this card's remembered entries. Never raises, never blocks a call."""
@@ -359,13 +430,20 @@ class VoiceEndpoint:
         parser available, fail closed: drop every event.
         """
         if not HAS_VERIFIED_PARSER or parse_signal_verified is None:
+            self.refusal_counts[auth.UNVERIFIED_SENDER] = \
+                self.refusal_counts.get(auth.UNVERIFIED_SENDER, 0) + 1
             log.warning("dropping event fail-closed: parse_signal_verified "
                         "unavailable (agent-phone too old for P0-1 routing)")
             return
         try:
             verified = parse_signal_verified(event, self.identity)
         except ValueError as e:
-            log.warning(f"ignoring untrusted event: {e}")
+            # BIP-340 over the gift-wrap/seal chain failed, the wrap was not
+            # addressed to us, or the rumor author does not match the seal.
+            # There is no verified sender, so there is nobody to answer.
+            self.refusal_counts[auth.UNVERIFIED_SENDER] = \
+                self.refusal_counts.get(auth.UNVERIFIED_SENDER, 0) + 1
+            log.warning(f"refused unverified signal: {e}")
             return
         sig = verified.signal
         sender_hex = getattr(verified, "sender_pubkey_hex", "") or verified.sender_pubkey.hex()
@@ -373,30 +451,39 @@ class VoiceEndpoint:
 
         if layer == "legacy-direct":
             if not _legacy_onelayer_authorized():
-                log.warning(f"legacy one-layer signal for call {sig.call_id[:8]}... "
-                            f"rejected (migration authorization off / phase-out "
-                            f"{LEGACY_ONELAYER_PHASEOUT}); dropping")
+                await self._refuse(sig.call_id, verified.sender_pubkey,
+                                   auth.LEGACY_WRAP,
+                                   f"one-layer wraps rejected (phase-out "
+                                   f"{LEGACY_ONELAYER_PHASEOUT})")
                 return
             log.warning(f"legacy one-layer signal accepted for call {sig.call_id[:8]}... "
                         f"(migration window, phase-out {LEGACY_ONELAYER_PHASEOUT}; "
                         f"set AGENT_VOICE_ALLOW_LEGACY_ONELAYER=0 to reject)")
 
+        # Identity binding per call: the first verified OFFER owns the
+        # call_id, and every later signal for that call must come from the
+        # same pubkey - answer, ICE, hangup and resume alike. A different
+        # pubkey is refused by code, not silently dropped, and never reaches
+        # a peer connection, an ICE candidate or a session record.
         if sig.type is SignalType.OFFER:
             bound = self.callers.get(sig.call_id)
             if bound is not None and bound != sender_hex:
-                log.warning(f"offer for call {sig.call_id[:8]}... from wrong sender "
-                            f"{sender_hex[:8]}... (bound caller {bound[:8]}...); dropping")
+                await self._refuse(sig.call_id, verified.sender_pubkey,
+                                   auth.WRONG_SENDER,
+                                   f"call bound to {bound[:12]}...")
                 return
             self.callers[sig.call_id] = sender_hex
         else:
             bound = self.callers.get(sig.call_id)
             if bound is None:
-                log.warning(f"{sig.type.value} for call {sig.call_id[:8]}... with no "
-                            f"verified offer binding; dropping (fail closed)")
+                await self._refuse(sig.call_id, verified.sender_pubkey,
+                                   auth.NO_BINDING,
+                                   f"{sig.type.value} without a verified offer")
                 return
             if bound != sender_hex:
-                log.warning(f"{sig.type.value} for call {sig.call_id[:8]}... from wrong "
-                            f"sender {sender_hex[:8]}... (bound caller {bound[:8]}...); dropping")
+                await self._refuse(sig.call_id, verified.sender_pubkey,
+                                   auth.WRONG_SENDER,
+                                   f"call bound to {bound[:12]}...")
                 return
 
         caller_pubkey = verified.sender_pubkey
@@ -409,7 +496,9 @@ class VoiceEndpoint:
             await self._close_call(sig.call_id, reason=sig.reason or "")
         elif sig.type is SignalType.ICE:
             await self._add_ice(sig)
-        # ANSWER is for callers; we only receive calls in v1
+        # ANSWER: we only receive calls in v1, so a verified answer from the
+        # bound caller is logged and ignored. From anyone else it was already
+        # refused above (wrong_sender / no_binding) before reaching here.
 
     async def _answer_offer(self, sig, caller_pubkey: bytes,
                             sender_hex: str = "") -> None:
@@ -426,7 +515,21 @@ class VoiceEndpoint:
             # window) must not spawn a second pc/answer for the same call.
             log.warning(f"duplicate offer for call {sig.call_id[:8]}... ignored")
             return
-        record = self._resume_session(sig, sender_hex)
+        # CARD identity rule first: a call for a card this npub has not
+        # bound (or has bound to a different hash) is refused before a
+        # single media object, track or session record is created.
+        if not self._identity_allows_calls():
+            await self._refuse(sig.call_id, caller_pubkey,
+                               self.identity_verdict.code or auth.BINDING_UNKNOWN,
+                               self.identity_verdict.detail)
+            self.callers.pop(sig.call_id, None)
+            return
+        record = await self._resume_session(sig, sender_hex, caller_pubkey)
+        if record is _REFUSED:
+            # A resume claim from another identity is refused outright: it
+            # must not be downgraded into a fresh session for that caller.
+            self.callers.pop(sig.call_id, None)
+            return
         if record is None:
             record = SessionRecord(
                 session_id=secrets.token_hex(8),
@@ -439,6 +542,11 @@ class VoiceEndpoint:
         else:
             log.info(f"session {record.session_id} resumed by call {sig.call_id[:8]}... "
                      f"({len(record.turns)} prior turn(s), greeting not repeated)")
+        # The session record keeps the caller identity, so a resume is
+        # judged on the session's own binding rather than on call state.
+        if record.caller_pubkey is None:
+            record.caller_pubkey = caller_pubkey
+            record.identity_rule = self.identity_verdict.rule
         record.call_id = sig.call_id
         self._call_session[sig.call_id] = record.session_id
         session = CallSession(self.identity)
@@ -635,11 +743,16 @@ class VoiceEndpoint:
         if state in ("failed", "closed", "disconnected"):
             await self._session_lost(call_id, state)
 
-    def _resume_session(self, sig, sender_hex: str) -> "SessionRecord | None":
+    async def _resume_session(self, sig, sender_hex: str,
+                              caller_pubkey: bytes | None = None
+                              ) -> "SessionRecord | object | None":
         """Session a resume-offer may continue; None means start a new one.
 
         Fail closed on every doubt: unknown session id, a different verified
-        sender, an expired/disabled window, or no resume token at all.
+        sender, an expired/disabled window, or no resume token at all. A
+        resume claim from another identity is refused with a code (never a
+        silent fresh session: a stranger would learn nothing, but the real
+        caller must not be able to be displaced).
         """
         sid = _resume_target(getattr(sig, "reason", None))
         if sid is None:
@@ -649,10 +762,14 @@ class VoiceEndpoint:
             log.warning("resume for unknown/finished session %s; starting a new one",
                         sid)
             return None
-        if record.caller_hex != sender_hex:
-            log.warning("resume for session %s from a different sender; "
-                        "starting a new session (fail closed)", sid)
-            return None
+        if record.caller_hex != sender_hex or (
+                record.caller_pubkey is not None
+                and caller_pubkey is not None
+                and record.caller_pubkey != caller_pubkey):
+            await self._refuse(sig.call_id, caller_pubkey,
+                               auth.SESSION_OTHER_CALLER,
+                               f"session {sid} belongs to {record.caller_hex[:12]}...")
+            return _REFUSED
         if not record.in_grace:
             log.warning("resume for session %s but it is not in a grace window; "
                         "starting a new one", sid)

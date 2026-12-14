@@ -9,8 +9,15 @@ and are never recorded here or in this repo.
 - `AGENT_VOICE_SECKEY` — endpoint identity key (or state-file fallback)
 - `AGENT_VOICE_STATE` — state directory for the persisted identity
 - `AGENT_VOICE_CARD` — card source (compiled JSON or CARD.md)
-- `AGENT_VOICE_REQUIRE_ACTING_HASH` — refuse startup without a CARD `acting_hash`
-- `AGENT_VOICE_VERIFY_BINDING` — verify the kind:0 acting-hash binding at startup
+- `AGENT_VOICE_REQUIRE_ACTING_HASH` — refuse startup without a CARD
+  `acting_hash`; also refuses calls when the published binding cannot be
+  verified (`card_unbound` / `binding_unknown`)
+- `AGENT_VOICE_VERIFY_BINDING` — kind:0 acting-hash binding check at startup.
+  **Default on.** `0/false/no/off` is accepted only for loopback relays or
+  with `AGENT_VOICE_ALLOW_UNVERIFIED_BINDING=1` (logged loudly); otherwise
+  the endpoint refuses to start. See `docs/caller-authentication.md`
+- `AGENT_VOICE_ALLOW_UNVERIFIED_BINDING` — the explicit override that lets
+  `VERIFY_BINDING=0` run against a public relay
 
 ## Transport (Nostr signalling)
 

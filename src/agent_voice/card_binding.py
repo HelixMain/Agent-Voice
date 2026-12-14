@@ -93,30 +93,63 @@ async def publish_binding(event: dict, relays: list[str]) -> None:
             log.warning(f"publish to {relay} failed: {e}")
 
 
+async def binding_state(npub_hex: str, expected_hash: str,
+                        relays: list[str]) -> str:
+    """What does this npub publish about its CARD, on any relay?
+
+    Returns one of:
+
+    - ``"verified"``     a kind:0 binding names this acting_hash
+    - ``"mismatch"``     a binding exists but names another CARD hash
+      (the npub claims to act for someone else: never a warning)
+    - ``"absent"``       relays answered, nothing published
+    - ``"unreachable"``  no relay could be asked (offline, no AUTH, error)
+
+    The distinction matters: only a *contradicting* claim is fail-closed on
+    its own. ``verify_binding`` keeps its old boolean shape for callers that
+    only want a yes/no.
+    """
+    if not HAS_MINIPAE:
+        raise RuntimeError("minipae is required")
+    answered = False
+    mismatch = False
+    for relay in relays:
+        try:
+            events = await minipae.query_authenticated(
+                relay, [npub_hex], None, kinds=[0])
+        except Exception as e:
+            log.warning(f"verify via {relay} failed: {e}")
+            continue
+        answered = True
+        for ev in events or []:
+            if ev.get("pubkey") not in (None, npub_hex):
+                continue  # relay handed us someone else's metadata
+            try:
+                content = json.loads(ev.get("content", "{}"))
+            except json.JSONDecodeError:
+                continue
+            binding = content.get("agent_voice_binding")
+            if not isinstance(binding, dict):
+                continue
+            if binding.get("acting_hash") == expected_hash:
+                log.info(f"binding verified via {relay}")
+                return "verified"
+            if binding.get("acting_hash"):
+                log.warning("binding on %s names acting_hash %s..., not ours",
+                            relay, str(binding.get("acting_hash"))[:16])
+                mismatch = True
+    if mismatch:
+        return "mismatch"
+    return "absent" if answered else "unreachable"
+
+
 async def verify_binding(npub_hex: str, expected_hash: str,
                          relays: list[str]) -> bool:
     """Fetch npub's kind:0 from relays; check acting_hash matches.
 
     Returns True if a valid binding is found on any relay.
     """
-    if not HAS_MINIPAE:
-        raise RuntimeError("minipae is required")
-    for relay in relays:
-        try:
-            events = await minipae.query_authenticated(
-                relay, [npub_hex], None, kinds=[0])
-            for ev in events or []:
-                try:
-                    content = json.loads(ev.get("content", "{}"))
-                    binding = content.get("agent_voice_binding", {})
-                    if binding.get("acting_hash") == expected_hash:
-                        log.info(f"binding verified via {relay}")
-                        return True
-                except (json.JSONDecodeError, KeyError):
-                    continue
-        except Exception as e:
-            log.warning(f"verify via {relay} failed: {e}")
-    return False
+    return (await binding_state(npub_hex, expected_hash, relays)) == "verified"
 
 
 def voice_network_entry(pubkey_hex: str, relays: list[str]) -> dict:
