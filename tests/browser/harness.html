@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>agent-voice browser harness</title></head>
+<body>
+<h1>agent-voice browser harness</h1>
+<p id="status">starting</p>
+<audio id="remoteAudio" autoplay playsinline></audio>
+<video id="remoteVideo" autoplay playsinline muted hidden></video>
+<script>
+// Browser compatibility probe for the agent-voice media path.
+// Mirrors what caller/index.html does (getUserMedia -> RTCPeerConnection ->
+// offer -> answer over HTTP here instead of Nostr) and reports facts only:
+// microphone settings, negotiated codecs, and whether remote audio actually
+// plays (analyser RMS on the received stream).
+const statusEl = document.getElementById('status');
+const result = { ua: navigator.userAgent, mic: null, codecs: [], playback: null,
+                 connection: null, errors: [] };
+const say = t => { statusEl.textContent = t; };
+
+function codecsFromSdp(sdp) {
+  // The negotiated audio payload types are the ones in the m=audio line.
+  const lines = sdp.split(/\r?\n/);
+  const mAudio = lines.find(l => l.startsWith('m=audio'));
+  if (!mAudio) return [];
+  const pts = mAudio.split(' ').slice(3);
+  const map = {};
+  for (const l of lines) {
+    const m = l.match(/^a=rtpmap:(\d+) ([^/]+)\/(\d+)(?:\/(\d+))?/);
+    if (m) map[m[1]] = `${m[2]}/${m[3]}${m[4] ? '/' + m[4] : ''}`;
+  }
+  return pts.map(pt => ({ pt, codec: map[pt] || 'unknown' }));
+}
+
+async function measurePlayback(stream) {
+  // Real playback: the received track feeds an AudioContext analyser. A
+  // silent/wrong path reads ~0, a live tone reads a healthy RMS.
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === 'suspended') {
+    // Firefox keeps resume() pending forever without a user gesture, so never
+    // wait on it unbounded: the probe clicks the page first, this is a guard.
+    try {
+      await Promise.race([ctx.resume(), new Promise(r => setTimeout(r, 1000))]);
+    } catch {}
+  }
+  const src = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  src.connect(analyser);
+  const buf = new Float32Array(analyser.fftSize);
+  let peak = 0, samples = 0;
+  const t0 = performance.now();
+  while (performance.now() - t0 < 1500) {
+    analyser.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (const v of buf) sum += v * v;
+    peak = Math.max(peak, Math.sqrt(sum / buf.length));
+    samples += 1;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  const el = document.getElementById('remoteAudio');
+  return { rms: Number(peak.toFixed(4)), samples,
+           audioElementPaused: el.paused, contextState: ctx.state };
+}
+
+async function run() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    result.errors.push('getUserMedia unavailable (insecure context?)');
+    return finish();
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const t = stream.getAudioTracks()[0];
+    const s = t.getSettings ? t.getSettings() : {};
+    result.mic = { ok: true, label: t.label, enabled: t.enabled,
+                   sampleRate: s.sampleRate || null,
+                   channelCount: s.channelCount || null };
+  } catch (e) {
+    result.mic = { ok: false, error: String(e) };
+    return finish();
+  }
+
+  say('mic ok, creating peer');
+  if (new URLSearchParams(location.search).get('video') === '1') {
+    // Stand-in camera: a canvas captureStream is a real video track the engine
+    // encodes, so the m=video line is negotiated for real.
+    const cv = document.createElement('canvas');
+    cv.width = 160; cv.height = 120;
+    const c2 = cv.getContext('2d');
+    let n = 0;
+    setInterval(() => {
+      c2.fillStyle = '#123'; c2.fillRect(0, 0, 160, 120);
+      c2.fillStyle = '#fc0'; c2.fillRect((n++ * 6) % 160, 40, 20, 40);
+    }, 100);
+    cv.captureStream(10).getVideoTracks().forEach(t => stream.addTrack(t));
+    result.videoOffered = true;
+  }
+  say('mic ok, creating peer');
+  const pc = new RTCPeerConnection();
+  stream.getTracks().forEach(t => pc.addTrack(t, stream));
+  const remote = new MediaStream();
+  const trackDone = new Promise(resolve => {
+    let settled = false;
+    pc.ontrack = e => {
+      remote.addTrack(e.track);
+      const el = document.getElementById('remoteAudio');
+      el.srcObject = remote;
+      el.play().catch(() => {});
+      if (!settled) { settled = true; resolve(e.track.kind); }
+    };
+    setTimeout(() => { if (!settled) resolve(null); }, 8000);
+  });
+
+  say('creating offer');
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  let answer;
+  try {
+    const resp = await fetch('/offer', { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sdp: pc.localDescription.sdp, type: 'offer' }) });
+    answer = await resp.json();
+    if (!resp.ok) throw new Error(answer.error || resp.statusText);
+  } catch (e) {
+    result.errors.push('answer failed: ' + e);
+    return finish();
+  }
+  say('setting answer');
+  await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+  result.codecs = codecsFromSdp(answer.sdp);
+  result.videoNegotiated = /\r?\nm=video \d+/.test(answer.sdp) &&
+                           !/(\r?\n)m=video 0 /.test(answer.sdp);
+
+  for (let i = 0; i < 100 && pc.connectionState !== 'connected'; i++)
+    await new Promise(r => setTimeout(r, 100));
+  result.connection = pc.connectionState;
+
+  say('waiting for remote track (state ' + pc.connectionState + ')');
+  const kind = await trackDone;
+  say('measuring playback');
+  if (kind === 'audio' || remote.getAudioTracks().length) {
+    const el = document.getElementById('remoteAudio');
+    const t0 = el.currentTime;
+    result.playback = await measurePlayback(remote);
+    await new Promise(r => setTimeout(r, 700));
+    // Decoder truth from RTP stats, independent of the audio device: a
+    // headless engine has no speakers, but packets still arrive and the
+    // element still advances its clock.
+    try {
+      const stats = await pc.getStats();
+      stats.forEach(r => {
+        if (r.type === 'inbound-rtp' && r.kind === 'video') {
+          result.videoRtp = { packetsReceived: r.packetsReceived,
+                              frameWidth: r.frameWidth, frameHeight: r.frameHeight };
+        }
+        if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+          result.rtp = { packetsReceived: r.packetsReceived,
+                         bytesReceived: r.bytesReceived,
+                         jitter: r.jitter, codec: result.codecs[0] && result.codecs[0].codec };
+        }
+      });
+    } catch (e) { result.errors.push('getStats failed: ' + e); }
+    result.playback.elementAdvanced = el.currentTime > t0;
+    result.playback.elementCurrentTime = Number(el.currentTime.toFixed(2));
+  } else {
+    result.errors.push('no remote audio track arrived');
+  }
+  pc.close();
+  finish();
+}
+
+async function finish() {
+  say('posting result');
+  try {
+    await fetch('/result', { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(result) });
+  } catch (e) { say('result POST failed: ' + e); }
+  window.__done = true;
+}
+
+say('running'); run().catch(e => { result.errors.push('run failed: ' + e); finish(); });
+</script>
+</body>
+</html>

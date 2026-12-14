@@ -285,3 +285,79 @@ version: 1
     no_tagline = {**card, "identity": {k: v for k, v in ident.items() if k != "tagline"}}
     assert "A neighbourhood cafe" in build_voice_system_prompt(no_tagline)
     assert opening_line(card).startswith("Thanks for calling Demo Cafe!")
+
+
+# ---------------------------------------------------------------------------
+# REAL compiler output (not a hand-typed approximation)
+#
+# tests/fixtures/card-0.2-santino.md is OMO's dna-compiler snapshot output for
+# business-card/0.2 (plural **Channels:**, plain machine anchors without an @N
+# suffix). tests/fixtures/card-0.1-santino.md is a compiled 0.1 card.
+# The allow-list must accept exactly 0.1 and 0.2, keep 0.1 readable, and
+# refuse anything else by name.
+
+from pathlib import Path  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures"
+CARD_02 = FIXTURES / "card-0.2-santino.md"
+CARD_01 = FIXTURES / "card-0.1-santino.md"
+
+
+def test_fixtures_are_real_compiler_output():
+    assert CARD_02.exists() and CARD_01.exists()
+    assert "format: business-card/0.2" in CARD_02.read_text()
+    assert "format: business-card/0.1" in CARD_01.read_text()
+    # the 0.2 shape that broke older parsers
+    assert "**Channels:**" in CARD_02.read_text()
+    assert "machine:identity_value {" in CARD_02.read_text()
+
+
+def test_real_0_2_card_loads_with_plural_channels():
+    card = _load_card(str(CARD_02))
+    assert card["format"] == "business-card/0.2"
+    ident = card["identity"]
+    assert ident["name"] == "Santino's Pizza"
+    assert ident["address"] == "499 Ernston Rd, Parlin, NJ 08859"
+    assert card["operations"]["channels"] == "phone"      # plural label
+    assert card["operations"]["hours"].startswith("Mon")
+    assert [o["name"] for o in card["offerings"]] == ["Classic Cheese Pizza",
+                                                     "Pepperoni Pizza"]
+
+
+def test_real_0_2_card_keeps_null_price_refusal():
+    """0.2 offerings carry no price: the prompt must mark them unquotable and
+    keep the absolute price rule, so the agent cannot invent a price."""
+    card = _load_card(str(CARD_02))
+    prompt = build_voice_system_prompt(card)
+    assert "NOT CONFIRMED" in prompt
+    assert "PRICE RULE" in prompt
+    assert "I don't have that price confirmed right now" in prompt
+
+
+def test_real_0_1_card_still_reads():
+    card = _load_card(str(CARD_01))
+    assert card["format"] == "business-card/0.1"
+    assert card["identity"]["name"] == "Santino's Pizza"
+    assert card["identity"]["website"].startswith("https://")
+    assert card["operations"]["channel"] == "phone"       # singular label
+    assert build_voice_system_prompt(card)
+
+
+def test_allow_list_is_exactly_two_formats(tmp_path):
+    assert CARD_FORMAT_SUPPORTED == {"business-card/0.1", "business-card/0.2"}
+    for bad in ("business-card/9.9", "business-card/0.3", "business-card/1.0",
+                "other-card/0.2", ""):
+        with pytest.raises(ValueError) as ei:
+            validate_card_format({"format": bad})
+        assert "business-card/0.2" in str(ei.value)
+
+
+def test_future_version_refused_from_a_real_style_md(tmp_path):
+    """A card that is otherwise well-formed 0.2, relabelled 9.9, must refuse
+    before any grounding happens."""
+    text = CARD_02.read_text().replace("format: business-card/0.2",
+                                       "format: business-card/9.9", 1)
+    path = _write(tmp_path, "CARD.md", text)
+    with pytest.raises(ValueError) as ei:
+        _load_card(path)
+    assert "9.9" in str(ei.value) and "business-card/0.2" in str(ei.value)
