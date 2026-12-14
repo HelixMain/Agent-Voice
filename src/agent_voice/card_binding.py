@@ -56,8 +56,9 @@ def load_card_frontmatter(card_path: str) -> dict:
 
 def build_binding(card_path: str, npub: str, pubkey_hex: str,
                    relays: list[str], *, sid_id: str | None = None,
-                   identity_key=None, issued_at: str | None = None,
-                   expires_at: str | None = None) -> dict:
+                   identity_key=None, issued_at: int | None = None,
+                   expires_at: int | None = None,
+                   card_hash: str | None = None) -> dict:
     """Create the binding content (not yet event-signed).
 
     Returns the kind:0 content dict. When `identity_key` (the company
@@ -70,7 +71,8 @@ def build_binding(card_path: str, npub: str, pubkey_hex: str,
     if not card_id or not acting_hash:
         raise ValueError("CARD.md frontmatter missing id or acting_hash")
     from .identity_binding import (BindingError, build_binding_record,
-                                   normalize_acting_hash, sid_id_from_card)
+                                   normalize_acting_hash, normalize_card_hash,
+                                   sid_id_from_card)
     bare_hash = normalize_acting_hash(acting_hash)   # D4: sha256: stays in CARD.md
     content = {
         "name": fm.get("title", card_id),
@@ -87,9 +89,19 @@ def build_binding(card_path: str, npub: str, pubkey_hex: str,
         },
     }
     sid = sid_id or sid_id_from_card(fm)
+    # Full card digest: `card_hash` on the card, or CARD.md's `hash:` (which
+    # carries the sha256: prefix; stripped, contract D4). `card_id` keeps the
+    # id, `card_hash` pins the exact bytes: one field never does both (D9).
+    digest = card_hash or fm.get("card_hash") or fm.get("hash")
+    try:
+        digest = normalize_card_hash(digest) if digest else None
+    except BindingError as e:
+        log.warning("card digest unusable, publishing without card_hash: %s", e)
+        digest = None
     if identity_key is not None and sid:
         record = build_binding_record(
             sid_id=sid, card_id=str(card_id), acting_hash=bare_hash,
+            card_hash=digest,
             pubkey_value=npub, private_key=identity_key, door="browser",
             issued_at=issued_at, expires_at=expires_at,
             carrier={"kind": "nostr-kind0",

@@ -39,8 +39,9 @@ def _key():
 def _record(**over):
     key = _key()
     rec = idb.build_binding_record(
-        sid_id=SID, card_id=CARD, acting_hash=HASH,
-        pubkey_value="npub1abc" + "x" * 50, private_key=key, door="browser")
+        sid_id=SID, card_id=CARD, acting_hash=HASH, card_hash="7e" * 32,
+        pubkey_value="npub1abc" + "x" * 50, private_key=key, door="browser",
+        issued_at=idb.unix_seconds())
     rec.update(over)
     return rec, key
 
@@ -54,8 +55,14 @@ def test_omo_fixture_records_verify_here(door):
         pytest.skip("OMO fixtures not present on this host")
     record = json.load(open(path))
     idb.verify_record(record, signer_pubkey_hex=FIXTURE_SIGNER, card_id=CARD,
-                      acting_hash=HASH, door=door,
-                      now=dt.datetime(2026, 12, 16, tzinfo=dt.timezone.utc))
+                      acting_hash=HASH, door=door, now=1797325200 + 3600)
+    # amended shape: integer unix seconds, key object for the signer, optional
+    # card hash carried separately from the card id
+    assert isinstance(record["issued_at"], int)
+    assert record["signer_pubkey"] == {"alg": "ed25519", "encoding": "hex",
+                                       "value": FIXTURE_SIGNER}
+    assert idb.BARE_HASH_RE.match(record["card_hash"])
+    assert record["card_id"] == CARD
     # and the three doors agree on the triple, which is the point of the contract
     assert record["sid_id"] == SID and record["card_id"] == CARD
     assert record["acting_hash"] == HASH
@@ -86,6 +93,11 @@ def test_valid_record_round_trip():
     assert rec["door"] == "browser"
     assert rec["pubkey"]["alg"] == "secp256k1-xonly"
     assert rec["pubkey"]["encoding"] == "bech32"
+    assert isinstance(rec["issued_at"], int) and rec["issued_at"] > 0
+    assert rec["signer_pubkey"]["alg"] == "ed25519"
+    assert rec["card_hash"] == "7e" * 32
+    # card_hash pins the bytes, card_id names the card: never one field for both
+    assert rec["card_id"] == CARD and rec["card_hash"] != rec["card_id"]
 
 
 @pytest.mark.parametrize("field,value,code", [
@@ -96,7 +108,12 @@ def test_valid_record_round_trip():
     ("door", "telephone ", "door"),
     ("card_id", "", "card_id"),
     ("signature", "00" * 63, "signature"),
-    ("signer_pubkey", "A" * 64, "signer_pubkey"),
+    ("signer_pubkey", "A" * 64, "signer_pubkey"),          # bare hex, old shape
+    ("signer_pubkey", {"alg": "ed25519", "encoding": "hex",
+                       "value": "A" * 64}, "signer_pubkey"),
+    ("issued_at", "2030-01-01T00:00:00Z", "schema"),        # RFC 3339, old shape
+    ("expires_at", "2030-01-01T00:00:00Z", "schema"),
+    ("card_hash", "sha256:" + HASH, "card_hash"),           # prefix stays in CARD.md
 ])
 def test_schema_refuses_bad_values(field, value, code):
     rec, _ = _record()
@@ -159,9 +176,9 @@ def test_tampering_any_signed_field_breaks_the_signature():
         elif field == "door":
             rec[field] = "mesh"
         elif field == "issued_at":
-            rec[field] = "2030-01-01T00:00:00Z"
+            rec[field] = 1893456000
         elif field == "signer_pubkey":
-            rec[field] = idb.public_hex(_key())
+            rec[field] = idb.signer_key_object(_key())
         with pytest.raises(idb.BindingError) as ei:
             idb.verify_record(rec, signer_pubkey_hex=idb.public_hex(key),
                               card_id=CARD, acting_hash=HASH,
@@ -207,34 +224,39 @@ def test_door_is_enforced_both_ways():
 
 def test_expiry_and_future_issue_are_refused_without_grace():
     key = _key()
+    jan1 = idb.parse_timestamp("2026-01-01T00:00:00Z")
+    feb1 = idb.parse_timestamp("2026-02-01T00:00:00Z")
     rec = idb.build_binding_record(
         sid_id=SID, card_id=CARD, acting_hash=HASH, pubkey_value="npub1" + "y" * 50,
-        private_key=key, issued_at="2026-01-01T00:00:00Z",
-        expires_at="2026-02-01T00:00:00Z")
-    ok = dt.datetime(2026, 1, 15, tzinfo=dt.timezone.utc)
+        private_key=key, issued_at=jan1, expires_at=feb1)
     idb.verify_record(rec, signer_pubkey_hex=idb.public_hex(key), card_id=CARD,
-                      acting_hash=HASH, now=ok)
+                      acting_hash=HASH, now=jan1 + 86400 * 14)
     with pytest.raises(idb.BindingError) as ei:
         idb.verify_record(rec, signer_pubkey_hex=idb.public_hex(key), card_id=CARD,
-                          acting_hash=HASH, now=dt.datetime(2026, 2, 1, tzinfo=dt.timezone.utc))
+                          acting_hash=HASH, now=feb1)          # no grace at expiry
     assert ei.value.code == "expired"
     future = idb.build_binding_record(
         sid_id=SID, card_id=CARD, acting_hash=HASH, pubkey_value="npub1" + "z" * 50,
-        private_key=key, issued_at="2027-01-01T00:00:00Z")
+        private_key=key, issued_at=idb.parse_timestamp("2027-01-01T00:00:00Z"))
     with pytest.raises(idb.BindingError) as ei:
         idb.verify_record(future, signer_pubkey_hex=idb.public_hex(key),
-                          card_id=CARD, acting_hash=HASH, now=ok)
+                          card_id=CARD, acting_hash=HASH, now=jan1 + 86400)
     assert ei.value.code == "future_issued_at"
+    # a string timestamp is refused at the boundary, not coerced
+    assert idb.parse_timestamp("1797325200") == 1797325200
+    assert idb.parse_timestamp("2026-12-15T09:00:00Z") == 1797325200
+    with pytest.raises(idb.BindingError):
+        idb.parse_timestamp("next tuesday")
 
 
 def test_newest_binding_wins():
     key = _key()
     old = idb.build_binding_record(
         sid_id=SID, card_id=CARD, acting_hash=HASH, pubkey_value="npub1" + "o" * 50,
-        private_key=key, issued_at="2026-01-01T00:00:00Z")
+        private_key=key, issued_at=idb.parse_timestamp("2026-01-01T00:00:00Z"))
     new = idb.build_binding_record(
         sid_id=SID, card_id=CARD, acting_hash=HASH, pubkey_value="npub1" + "n" * 50,
-        private_key=key, issued_at="2026-06-01T00:00:00Z")
+        private_key=key, issued_at=idb.parse_timestamp("2026-06-01T00:00:00Z"))
     assert idb.newest_record([old, new])["issued_at"] == new["issued_at"]
     with pytest.raises(idb.BindingError) as ei:
         idb.verify_record(old, signer_pubkey_hex=idb.public_hex(key), card_id=CARD,
@@ -283,7 +305,7 @@ def test_kind0_carries_human_fields_and_the_record(tmp_path):
     card_md = tmp_path / "CARD.md"
     card_md.write_text(
         "---\nid: dna_eco_voice\ntitle: Eco Voice\nversion: 4\n"
-        f"acting_hash: sha256:{HASH}\n---\n\nbody\n")
+        f"acting_hash: sha256:{HASH}\nhash: sha256:{'7e' * 32}\n---\n\nbody\n")
     key = _key()
     content = build_binding(str(card_md), "npub1" + "q" * 50, "ab" * 32,
                             ["wss://relay"], sid_id="sid:eco-voice-reception",
@@ -298,6 +320,7 @@ def test_kind0_carries_human_fields_and_the_record(tmp_path):
     assert record["sid_id"] == SID                 # colon form normalised
     assert record["door"] == "browser"
     assert record["carrier"]["kind"] == "nostr-kind0"
+    assert record["card_hash"] == "7e" * 32          # full digest, own field (D9)
 
 
 def test_kind0_without_key_publishes_human_fields_only(tmp_path):
@@ -319,6 +342,8 @@ def test_invite_round_trip_and_purpose_separation():
         card_id=CARD, acting_hash=HASH, private_key=key, ttl_seconds=300)
     claims = idb.verify_invite_token(token, signer_pubkey_hex=idb.public_hex(key))
     assert claims.purpose == idb.INVITE_PURPOSE_CALL and claims.card_id == CARD
+    assert isinstance(token["issued_at"], int) and token["expires_at"] > token["issued_at"]
+    assert token["signer_pubkey"]["alg"] == "ed25519"
 
     # a binding signature must never be replayable as an invite
     record = idb.build_binding_record(
@@ -347,10 +372,11 @@ def test_invite_expiry_and_pinning():
     token = idb.build_invite_token(
         token_id="inv-2", purpose=idb.INVITE_PURPOSE_CALL, sid_id=SID,
         card_id=CARD, acting_hash=HASH, private_key=key,
-        issued_at="2026-01-01T00:00:00Z", expires_at="2026-01-01T00:05:00Z")
+        issued_at=idb.parse_timestamp("2026-01-01T00:00:00Z"),
+        expires_at=idb.parse_timestamp("2026-01-01T00:05:00Z"))
     with pytest.raises(idb.BindingError) as ei:
         idb.verify_invite_token(token, signer_pubkey_hex=idb.public_hex(key),
-                                now=dt.datetime(2026, 1, 1, 0, 6, tzinfo=dt.timezone.utc))
+                                now=idb.parse_timestamp("2026-01-01T00:06:00Z"))
     assert ei.value.code == "expired"
     with pytest.raises(idb.BindingError) as ei:
         idb.verify_invite_token(token, signer_pubkey_hex=idb.public_hex(_key()))

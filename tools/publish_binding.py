@@ -55,7 +55,11 @@ async def main() -> int:
                     help="company slug for the default identity key path")
     ap.add_argument("--identity-key", default=os.environ.get(idb.IDENTITY_KEY_ENV, ""),
                     help="path to the company Ed25519 identity key (0600)")
-    ap.add_argument("--expires", default=None, help="optional RFC 3339 expiry")
+    ap.add_argument("--expires", default=None,
+                    help="optional expiry: unix seconds or RFC 3339 (converted "
+                         "at this boundary; the record itself is integer seconds)")
+    ap.add_argument("--issued", default=None,
+                    help="optional issued_at override (unix seconds or RFC 3339)")
     ap.add_argument("--dry-run", action="store_true",
                     help="build and print, publish nothing")
     args = ap.parse_args()
@@ -81,9 +85,15 @@ async def main() -> int:
     else:
         sid_id = idb.sid_id_from_card(load_card_frontmatter(args.card))
 
+    try:
+        expires_at = idb.parse_timestamp(args.expires, "expires_at") if args.expires else None
+        issued_at = idb.parse_timestamp(args.issued, "issued_at") if args.issued else None
+    except idb.BindingError as e:
+        print(f"timestamp unusable: {e}", file=sys.stderr)
+        return 2
     content = build_binding(args.card, identity.npub, identity.pubkey_hex,
                             relays, sid_id=sid_id, identity_key=company_key,
-                            expires_at=args.expires)
+                            issued_at=issued_at, expires_at=expires_at)
     record = content["agent_voice_binding"].get("record")
     if record is None:
         print("publishing the human kind:0 only: no canonical record "
@@ -91,6 +101,12 @@ async def main() -> int:
     else:
         print(f"record: schema={record['schema']} sid={record['sid_id']} "
               f"card={record['card_id']} door={record['door']} "
+              f"issued_at={record['issued_at']} "
+              f"({idb.rfc3339(record['issued_at'])}) "
+              f"card_hash={(record.get('card_hash') or '(none)')[:16]} "
+              f"signer={record['signer_pubkey']['alg']}/"
+              f"{record['signer_pubkey']['encoding']}:"
+              f"{record['signer_pubkey']['value'][:16]}... "
               f"body_sha256={idb.body_sha256(record)}")
 
     event = sign_binding(content, identity.seckey)

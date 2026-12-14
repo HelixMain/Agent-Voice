@@ -5,8 +5,10 @@ carries the canonical signed `record` (`helix.agent-identity-binding/1`) that
 the mesh and telephone doors can verify byte-for-byte. Invite tokens are
 defined (`helix.invite-token/1`) but nothing acts on them yet.
 
-Contract: OMO `agent-os/contracts/agent-identity-binding.{json,md}` at
-`9cf5108`. This repo only reads that contract; it is not edited from here.
+Contract: OMO `agent-os/contracts/agent-identity-binding.{json,md}`, drafted
+at `9cf5108` and amended at `f54d536` (integer unix timestamps, key object for
+`signer_pubkey`, optional `card_hash`). This repo only reads that contract; it
+is not edited from here.
 
 ## What is published
 
@@ -17,10 +19,26 @@ kind:0 content
     ├── card_id, card_version, protocol, npub, pubkey, relays   ← pre-contract, kept
     ├── acting_hash                  ← now bare hex (was sha256:...)
     └── record                       ← NEW: helix.agent-identity-binding/1
-        {schema, sid_id, card_id, acting_hash, pubkey{alg,encoding,value},
-         door:"browser", issued_at, [expires_at], signer_pubkey, signature,
+        {schema, sid_id, card_id, [card_hash], acting_hash,
+         pubkey{alg,encoding,value}, door:"browser",
+         issued_at, [expires_at],               ← integer unix seconds
+         signer_pubkey{alg:"ed25519", encoding:"hex", value},
+         signature,
          carrier{kind:"nostr-kind0", ref}}
 ```
+
+Amended shape (contract `f54d536`, not negotiable per door):
+
+- **timestamps are integers** (unix seconds). RFC 3339 admits offsets and
+  fractional seconds, which two honest implementations canonicalise
+  differently; an integer has exactly one spelling inside a signed body. A
+  friendly date string is accepted only at the tool boundary
+  (`--expires "2027-01-01T00:00:00Z"`), converted before signing.
+- **`signer_pubkey` is a key object** `{alg:"ed25519", encoding:"hex", value}`
+  like every other key, not a bare hex string.
+- **`card_hash` is separate from `card_id`**: the id names the card, the
+  digest pins its exact bytes (bare hex, `sha256:` stripped on read). One
+  field never carries both.
 
 A kind:0 event signature covers the whole event, so it can never be
 re-verified as an assertion about `(sid_id, card_id, acting_hash)`. The
@@ -54,7 +72,8 @@ HELIX_IDENTITY_KEY=/etc/helix/identity/<company>.ed25519.key \
 AGENT_VOICE_SECKEY=<nostr 32-byte hex> \
 AGENT_VOICE_SID_ID=sid_eco-voice-reception \
   ../../.venv/bin/python tools/publish_binding.py \
-    --card /path/CARD.md --relays wss://relay.primal.net [--dry-run]
+    --card /path/CARD.md --relays wss://relay.primal.net \
+    [--expires "2027-01-01T00:00:00Z"] [--dry-run]
 ```
 
 Without a company key or a SID id the tool publishes the human kind:0 only
@@ -64,7 +83,8 @@ Nothing here is required to answer calls.
 ## Verification states (what the endpoint does with its own binding)
 
 `card_binding.binding_state(..., expected_card_id=..., signer_pubkey_hex=...)`
-returns one state, and `caller_auth.verdict` turns it into the call rule:
+returns one state, and verification also cross-checks `card_hash` when the
+reader knows the card digest, and `caller_auth.verdict` turns it into the call rule:
 
 | State | Meaning | Calls |
 |---|---|---|
@@ -102,7 +122,8 @@ Defined, tested, and deliberately **not wired to call admission**:
   replayed as an invite and an invite cannot be read as a binding (tested both
   ways).
 - Signed by the same company identity key; expiry is mandatory (no
-  "valid forever" invite).
+  "valid forever" invite); timestamps and the signer field follow the same
+  amended shapes as a binding record.
 - A caller presenting a token has **no effect today**: the allow-list
   behaviour is a separate, open decision.
 

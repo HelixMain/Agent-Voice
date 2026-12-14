@@ -2,8 +2,10 @@
 
 One record for the triple `(sid_id, card_id, acting_hash)` plus the runtime
 key that acts under it, per OMO `agent-os/contracts/agent-identity-binding`
-(contract commit 9cf5108). The browser door publishes it inside the human
-kind:0 metadata as `content.agent_voice_binding.record`.
+(contract `9cf5108`, amended at `f54d536`: integer unix timestamps instead of
+RFC 3339 strings, `signer_pubkey` as a key object, optional `card_hash`).
+The browser door publishes it inside the human kind:0 metadata as
+`content.agent_voice_binding.record`.
 
 Why a record on top of the kind:0 event: a Nostr event signature covers the
 whole event (id, tags, created_at, relay context), so it cannot be
@@ -17,6 +19,12 @@ Canonical body rule (must match OMO exactly):
     record minus `signature` and `carrier`,
     json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False),
     UTF-8.
+
+Timestamps are integer unix seconds for the same reason: a signed body must
+have exactly one spelling of an instant, and `2026-12-15T09:00:00Z`,
+`2026-12-15T09:00:00+00:00` and fractional seconds are three spellings of one
+moment. A friendly date string is accepted only at the tool boundary, never
+inside the record.
 
 Invite tokens (`helix.invite-token/1`) are defined here too, with `purpose`
 inside the signed body so a binding signature can never be replayed as an
@@ -43,8 +51,8 @@ INVITE_SCHEMA = "helix.invite-token/1"
 
 DOORS = ("browser", "mesh", "telephone")
 BINDING_FIELDS = frozenset({
-    "schema", "sid_id", "card_id", "acting_hash", "pubkey", "door",
-    "issued_at", "expires_at", "signer_pubkey", "signature", "carrier",
+    "schema", "sid_id", "card_id", "card_hash", "acting_hash", "pubkey",
+    "door", "issued_at", "expires_at", "signer_pubkey", "signature", "carrier",
 })
 BINDING_REQUIRED = frozenset({
     "schema", "sid_id", "card_id", "acting_hash", "pubkey", "door",
@@ -58,6 +66,7 @@ ED_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SIG_RE = re.compile(r"^[0-9a-f]{128}$")
 PUBKEY_ALGS = ("ed25519", "secp256k1-xonly")
 PUBKEY_ENCODINGS = ("hex", "bech32")
+KEY_FIELDS = frozenset({"alg", "encoding", "value"})
 
 # A binding's issued_at may be a little ahead of the reader's clock.
 MAX_CLOCK_SKEW_SECONDS = 300
@@ -82,7 +91,7 @@ class BindingError(ValueError):
 
 # --------------------------------------------------------------- normalising
 
-def normalize_acting_hash(raw: Any) -> str:
+def _normalize_bare_hash(raw: Any, field: str) -> str:
     """Bare lowercase 64-hex from the two spellings in the wild.
 
     CARD.md frontmatter carries `sha256:<hex>`; records and JSON carry bare
@@ -90,14 +99,24 @@ def normalize_acting_hash(raw: Any) -> str:
     equal. Anything else is refused rather than coerced.
     """
     if not isinstance(raw, str) or not raw.strip():
-        raise BindingError("acting_hash", "missing or not a string")
+        raise BindingError(field, "missing or not a string")
     value = raw.strip()
     if value.lower().startswith("sha256:"):
         value = value.split(":", 1)[1].strip()
     value = value.lower()
     if not BARE_HASH_RE.match(value):
-        raise BindingError("acting_hash", f"not bare 64-hex: {raw[:20]!r}")
+        raise BindingError(field, f"not bare 64-hex: {raw[:20]!r}")
     return value
+
+
+def normalize_acting_hash(raw: Any) -> str:
+    """Bare lowercase 64-hex acting hash (the 7 acting keys)."""
+    return _normalize_bare_hash(raw, "acting_hash")
+
+
+def normalize_card_hash(raw: Any) -> str:
+    """Bare lowercase 64-hex full card digest (optional `card_hash`)."""
+    return _normalize_bare_hash(raw, "card_hash")
 
 
 def normalize_sid_id(raw: Any, *, strict: bool = False) -> str:
@@ -138,28 +157,68 @@ def sid_id_from_card(card: dict | None) -> str | None:
     return None
 
 
-def rfc3339(when: float | _dt.datetime | None = None) -> str:
-    """RFC 3339 UTC with a Z suffix, second precision."""
+# ---------------------------------------------------------------- timestamps
+
+def unix_seconds(when: float | _dt.datetime | None = None) -> int:
+    """Integer unix seconds: the only spelling of an instant in a record."""
     if when is None:
-        dt = _dt.datetime.now(_dt.timezone.utc)
-    elif isinstance(when, (int, float)):
-        dt = _dt.datetime.fromtimestamp(when, _dt.timezone.utc)
-    else:
-        dt = when if when.tzinfo else when.replace(tzinfo=_dt.timezone.utc)
-    return dt.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return int(_dt.datetime.now(_dt.timezone.utc).timestamp())
+    if isinstance(when, (int, float)):
+        return int(when)
+    dt = when if when.tzinfo else when.replace(tzinfo=_dt.timezone.utc)
+    return int(dt.timestamp())
 
 
-def _parse_time(raw: Any, field: str) -> _dt.datetime:
-    if not isinstance(raw, str):
-        raise BindingError("schema", f"{field} is not a string")
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = _dt.datetime.fromisoformat(text)
-    except ValueError:
-        raise BindingError("schema", f"{field} is not RFC 3339: {raw!r}") from None
-    return dt if dt.tzinfo else dt.replace(tzinfo=_dt.timezone.utc)
+def parse_timestamp(raw: Any, field: str = "timestamp") -> int:
+    """Boundary helper for tools: integer seconds or an RFC 3339 string.
+
+    The record itself never accepts the string form (that is the amendment's
+    whole point); this is for a command-line flag or an env var, where a human
+    types a date.
+    """
+    if isinstance(raw, bool):
+        raise BindingError(field, "boolean is not a timestamp")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise BindingError(field, "negative timestamp")
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if re.fullmatch(r"\d+", text):
+            return int(text)
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = _dt.datetime.fromisoformat(text)
+        except ValueError:
+            raise BindingError(field, f"not unix seconds or RFC 3339: {raw!r}") from None
+        return unix_seconds(dt if dt.tzinfo else dt.replace(tzinfo=_dt.timezone.utc))
+    raise BindingError(field, f"not unix seconds or RFC 3339: {raw!r}")
+
+
+def rfc3339(seconds: int) -> str:
+    """Human-readable rendering of unix seconds (logs and docs only)."""
+    return _dt.datetime.fromtimestamp(int(seconds), _dt.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_unix(raw: Any, field: str) -> int:
+    """Record timestamps: integers only, booleans refused."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise BindingError("schema",
+                           f"{field} must be an integer unix timestamp, got "
+                           f"{type(raw).__name__}")
+    if raw < 0:
+        raise BindingError("schema", f"{field} must not be negative")
+    return raw
+
+
+def _now_unix(now: float | _dt.datetime | None) -> int:
+    if now is None:
+        return unix_seconds()
+    if isinstance(now, _dt.datetime):
+        return unix_seconds(now)
+    return int(now)
 
 
 # ---------------------------------------------------------------- canonical
@@ -169,7 +228,7 @@ def canonical_body(record: dict) -> bytes:
 
     `signature` is the output and `carrier` is transport detail; both are
     excluded so moving a record between carriers does not require re-signing
-    an identity.
+    an identity. `purpose` in an invite token is inside these bytes.
     """
     body = {k: v for k, v in record.items() if k not in ("signature", "carrier")}
     return json.dumps(body, sort_keys=True, separators=(",", ":"),
@@ -250,13 +309,26 @@ def public_hex(private_key) -> str:
         format=serialization.PublicFormat.Raw).hex()
 
 
+def signer_key_object(private_key) -> dict:
+    """`signer_pubkey` as a key object, the same shape as `pubkey`."""
+    return {"alg": "ed25519", "encoding": "hex", "value": public_hex(private_key)}
+
+
+def signer_pubkey_hex(record: dict) -> str:
+    """The hex inside a record's `signer_pubkey` object ("" when malformed)."""
+    signer = record.get("signer_pubkey")
+    if isinstance(signer, dict) and isinstance(signer.get("value"), str):
+        return signer["value"]
+    return ""
+
+
 # ------------------------------------------------------------------ signing
 
 def sign_binding_record(record: dict, private_key) -> dict:
     """Return the record with `signature` over its canonical body."""
-    Ed25519PrivateKey, _ = _ed25519()  # ensures the library is present
+    _ed25519()  # ensures the library is present
     out = {k: v for k, v in record.items() if k != "signature"}
-    out["signer_pubkey"] = out.get("signer_pubkey") or public_hex(private_key)
+    out["signer_pubkey"] = signer_key_object(private_key)
     out["signature"] = private_key.sign(canonical_body(out)).hex()
     return out
 
@@ -266,14 +338,15 @@ def build_binding_record(*, sid_id: str, card_id: str, acting_hash: str,
                          door: str = "browser",
                          pubkey_alg: str | None = None,
                          pubkey_encoding: str | None = None,
-                         issued_at: str | None = None,
-                         expires_at: str | None = None,
+                         issued_at: int | None = None,
+                         expires_at: int | None = None,
+                         card_hash: str | None = None,
                          carrier: dict | None = None) -> dict:
     """Build and sign a canonical binding record.
 
     Defaults describe the browser door: the runtime key is the Nostr npub
     (`secp256k1-xonly` + bech32), while the signer is the Ed25519 company
-    identity key.
+    identity key. `issued_at`/`expires_at` are integer unix seconds.
     """
     if door not in DOORS:
         raise BindingError("door", f"unknown door {door!r}")
@@ -289,11 +362,13 @@ def build_binding_record(*, sid_id: str, card_id: str, acting_hash: str,
         "pubkey": {"alg": pubkey_alg, "encoding": pubkey_encoding,
                    "value": pubkey_value},
         "door": door,
-        "issued_at": issued_at or rfc3339(),
-        "signer_pubkey": public_hex(private_key),
+        "issued_at": unix_seconds() if issued_at is None else int(issued_at),
+        "signer_pubkey": signer_key_object(private_key),
     }
+    if card_hash is not None:
+        record["card_hash"] = normalize_card_hash(card_hash)
     if expires_at is not None:
-        record["expires_at"] = expires_at
+        record["expires_at"] = int(expires_at)
     signed = sign_binding_record(record, private_key)
     if carrier is not None:
         signed["carrier"] = carrier
@@ -302,6 +377,17 @@ def build_binding_record(*, sid_id: str, card_id: str, acting_hash: str,
 
 
 # --------------------------------------------------------------- validation
+
+def _validate_key_object(value: Any, field: str, algs, encodings) -> None:
+    if not isinstance(value, dict) or set(value) != KEY_FIELDS:
+        raise BindingError(field, "expected exactly {alg, encoding, value}")
+    if value["alg"] not in algs:
+        raise BindingError(field, f"unknown alg {value['alg']!r}")
+    if value["encoding"] not in encodings:
+        raise BindingError(field, f"unknown encoding {value['encoding']!r}")
+    if not isinstance(value["value"], str) or not 16 <= len(value["value"]) <= 128:
+        raise BindingError(field, "value must be 16..128 characters")
+
 
 def validate_record(record: Any) -> dict:
     """Schema validation only (no signature, no card). Raises BindingError."""
@@ -323,29 +409,28 @@ def validate_record(record: Any) -> dict:
         raise BindingError("sid_id", "longer than 96 characters")
     if not isinstance(record["card_id"], str) or not CARD_ID_RE.match(record["card_id"]):
         raise BindingError("card_id", f"not a card id: {record['card_id']!r}")
+    if "card_hash" in record and (
+            not isinstance(record["card_hash"], str)
+            or not BARE_HASH_RE.match(record["card_hash"])):
+        raise BindingError("card_hash", "must be bare lowercase 64-hex")
     if not isinstance(record["acting_hash"], str) or not BARE_HASH_RE.match(record["acting_hash"]):
         raise BindingError("acting_hash",
                            "must be bare lowercase 64-hex (no sha256: prefix)")
+    _validate_key_object(record["pubkey"], "pubkey", PUBKEY_ALGS, PUBKEY_ENCODINGS)
     pubkey = record["pubkey"]
-    if not isinstance(pubkey, dict) or set(pubkey) != {"alg", "encoding", "value"}:
-        raise BindingError("pubkey", "expected exactly {alg, encoding, value}")
-    if pubkey["alg"] not in PUBKEY_ALGS:
-        raise BindingError("pubkey", f"unknown alg {pubkey['alg']!r}")
-    if pubkey["encoding"] not in PUBKEY_ENCODINGS:
-        raise BindingError("pubkey", f"unknown encoding {pubkey['encoding']!r}")
-    if not isinstance(pubkey["value"], str) or not 16 <= len(pubkey["value"]) <= 128:
-        raise BindingError("pubkey", "value must be 16..128 characters")
     if pubkey["alg"] == "secp256k1-xonly" and not pubkey["value"].startswith("npub1"):
         raise BindingError("pubkey", "secp256k1-xonly expects an npub1... value")
-    if pubkey["alg"] == "ed25519" and not re.fullmatch(r"[0-9a-f]{64}", pubkey["value"]):
+    if pubkey["alg"] == "ed25519" and not ED_HEX_RE.match(pubkey["value"]):
         raise BindingError("pubkey", "ed25519 expects lowercase 64-hex")
     if record["door"] not in DOORS:
         raise BindingError("door", f"unknown door {record['door']!r}")
-    _parse_time(record["issued_at"], "issued_at")
+    issued = _parse_unix(record["issued_at"], "issued_at")
     if "expires_at" in record:
-        if _parse_time(record["expires_at"], "expires_at") <= _parse_time(record["issued_at"], "issued_at"):
+        if _parse_unix(record["expires_at"], "expires_at") <= issued:
             raise BindingError("expires_at", "not after issued_at")
-    if not isinstance(record["signer_pubkey"], str) or not ED_HEX_RE.match(record["signer_pubkey"]):
+    _validate_key_object(record["signer_pubkey"], "signer_pubkey",
+                         ("ed25519",), ("hex",))
+    if not ED_HEX_RE.match(record["signer_pubkey"]["value"]):
         raise BindingError("signer_pubkey", "expected lowercase 64-hex Ed25519 public key")
     if not isinstance(record["signature"], str) or not SIG_RE.match(record["signature"]):
         raise BindingError("signature", "expected 128 lowercase hex")
@@ -361,22 +446,26 @@ def validate_record(record: Any) -> dict:
 def verify_record(record: Any, *, signer_pubkey_hex: str, card_id: str,
                   acting_hash: str, door: str = "browser",
                   now: float | _dt.datetime | None = None,
-                  newest_issued_at: str | None = None,
-                  max_skew: int = MAX_CLOCK_SKEW_SECONDS) -> dict:
+                  newest_issued_at: int | None = None,
+                  max_skew: int = MAX_CLOCK_SKEW_SECONDS,
+                  card_hash: str | None = None) -> dict:
     """Verify a binding record in the contract's order; fail at the first failure.
 
     `signer_pubkey_hex` is PINNED by the reader (provisioning), never taken
-    from the record being validated. `card_id`/`acting_hash` come from the
-    card the reader loaded, because a record can be old but a card cannot lie
-    about its own bytes. Returns the record on success.
+    from the record being validated; it is compared against the record's
+    `signer_pubkey.value`. `card_id`/`acting_hash` come from the card the
+    reader loaded, because a record can be old but a card cannot lie about
+    its own bytes. When the record carries `card_hash` and the reader knows
+    the card digest, they must agree. Returns the record on success.
     """
     validate_record(record)
     pinned = (signer_pubkey_hex or "").strip().lower()
     if not ED_HEX_RE.match(pinned):
         raise BindingError("signer_pinned", "verifier has no pinned signer key")
-    if record["signer_pubkey"] != pinned:
+    signed_by = record["signer_pubkey"]["value"]
+    if signed_by != pinned:
         raise BindingError("signer_pinned",
-                           f"record signed by {record['signer_pubkey'][:16]}..., "
+                           f"record signed by {signed_by[:16]}..., "
                            f"pinned {pinned[:16]}...")
     _, Ed25519PublicKey = _ed25519()
     try:
@@ -388,26 +477,25 @@ def verify_record(record: Any, *, signer_pubkey_hex: str, card_id: str,
     if record["card_id"] != card_id:
         raise BindingError("card_id",
                            f"record names {record['card_id']!r}, card is {card_id!r}")
+    if card_hash is not None and "card_hash" in record:
+        if record["card_hash"] != normalize_card_hash(card_hash):
+            raise BindingError("card_hash", "record pins a different card digest")
     if record["acting_hash"] != normalize_acting_hash(acting_hash):
         raise BindingError("acting_hash",
                            "record acting_hash does not match the card's")
     if record["door"] != door:
         raise BindingError("door",
                            f"record is for the {record['door']} door, reader is {door}")
-    now_dt = (_dt.datetime.fromtimestamp(now, _dt.timezone.utc)
-              if isinstance(now, (int, float)) else
-              (now if isinstance(now, _dt.datetime) else _dt.datetime.now(_dt.timezone.utc)))
-    if now_dt.tzinfo is None:
-        now_dt = now_dt.replace(tzinfo=_dt.timezone.utc)
-    issued = _parse_time(record["issued_at"], "issued_at")
-    if (issued - now_dt).total_seconds() > max_skew:
+    now_s = _now_unix(now)
+    issued = _parse_unix(record["issued_at"], "issued_at")
+    if issued - now_s > max_skew:
         raise BindingError("future_issued_at",
-                           f"issued_at {record['issued_at']} is ahead of the reader")
+                           f"issued_at {issued} is ahead of the reader")
     if "expires_at" in record:
-        if now_dt >= _parse_time(record["expires_at"], "expires_at"):
+        if now_s >= _parse_unix(record["expires_at"], "expires_at"):
             raise BindingError("expired", f"expired at {record['expires_at']}")
     if newest_issued_at is not None:
-        newest = _parse_time(newest_issued_at, "newest_issued_at")
+        newest = _parse_unix(int(newest_issued_at), "newest_issued_at")
         if issued < newest:
             raise BindingError("stale", "a newer binding exists for this "
                                         "(sid_id, card_id, door)")
@@ -419,7 +507,7 @@ def newest_record(records: list[dict]) -> dict | None:
     best, best_at = None, None
     for rec in records:
         try:
-            at = _parse_time(rec.get("issued_at"), "issued_at")
+            at = _parse_unix(rec.get("issued_at"), "issued_at")
         except BindingError:
             continue
         if best_at is None or at > best_at:
@@ -437,30 +525,31 @@ class InviteClaims:
     sid_id: str
     card_id: str
     acting_hash: str
-    issued_at: str
-    expires_at: str
+    issued_at: int
+    expires_at: int
     signer_pubkey: str
 
 
 def build_invite_token(*, token_id: str, purpose: str, sid_id: str,
                        card_id: str, acting_hash: str, private_key,
-                       issued_at: str | None = None,
-                       expires_at: str | None = None,
+                       issued_at: int | None = None,
+                       expires_at: int | None = None,
                        ttl_seconds: int = 300,
+                       card_hash: str | None = None,
                        carrier: dict | None = None) -> dict:
     """Build and sign `helix.invite-token/1`.
 
     `purpose` is part of the signed body on purpose: a binding signature can
     never be replayed as an invite, or an invite as a binding (contract D7).
-    The token expires; there is no "valid forever" invite.
+    The token expires; there is no "valid forever" invite. Timestamps are
+    integer unix seconds, like a binding record.
     """
     if purpose != INVITE_PURPOSE_CALL:
         raise BindingError("purpose", f"unknown invite purpose {purpose!r}")
-    issued = issued_at or rfc3339()
+    issued = unix_seconds() if issued_at is None else int(issued_at)
     if expires_at is None:
-        base = _parse_time(issued, "issued_at")
-        expires_at = rfc3339(base + _dt.timedelta(seconds=max(1, int(ttl_seconds))))
-    record = {
+        expires_at = issued + max(1, int(ttl_seconds))
+    token = {
         "schema": INVITE_SCHEMA,
         "token_id": token_id,
         "purpose": purpose,
@@ -468,10 +557,12 @@ def build_invite_token(*, token_id: str, purpose: str, sid_id: str,
         "card_id": card_id,
         "acting_hash": normalize_acting_hash(acting_hash),
         "issued_at": issued,
-        "expires_at": expires_at,
-        "signer_pubkey": public_hex(private_key),
+        "expires_at": int(expires_at),
+        "signer_pubkey": signer_key_object(private_key),
     }
-    signed = dict(record)
+    if card_hash is not None:
+        token["card_hash"] = normalize_card_hash(card_hash)
+    signed = dict(token)
     signed["signature"] = private_key.sign(canonical_body(signed)).hex()
     if carrier is not None:
         signed["carrier"] = carrier
@@ -489,12 +580,12 @@ def verify_invite_token(token: Any, *, signer_pubkey_hex: str,
         raise BindingError("schema",
                            f"not an invite token (schema {schema!r})")
     allowed = {"schema", "token_id", "purpose", "sid_id", "card_id",
-               "acting_hash", "issued_at", "expires_at", "signer_pubkey",
-               "signature", "carrier"}
+               "card_hash", "acting_hash", "issued_at", "expires_at",
+               "signer_pubkey", "signature", "carrier"}
     extra = set(token) - allowed
     if extra:
         raise BindingError("schema", f"unexpected fields: {sorted(extra)}")
-    missing = allowed - {"carrier"} - set(token)
+    missing = allowed - {"carrier", "card_hash"} - set(token)
     if missing:
         raise BindingError("schema", f"missing fields: {sorted(missing)}")
     if token.get("purpose") != purpose:
@@ -506,12 +597,14 @@ def verify_invite_token(token: Any, *, signer_pubkey_hex: str,
         raise BindingError("sid_id", f"not sid_<slug>: {token['sid_id']!r}")
     if not isinstance(token["acting_hash"], str) or not BARE_HASH_RE.match(token["acting_hash"]):
         raise BindingError("acting_hash", "must be bare lowercase 64-hex")
+    _validate_key_object(token["signer_pubkey"], "signer_pubkey",
+                         ("ed25519",), ("hex",))
     if not SIG_RE.match(str(token.get("signature", ""))):
         raise BindingError("signature", "expected 128 lowercase hex")
     pinned = (signer_pubkey_hex or "").strip().lower()
     if not ED_HEX_RE.match(pinned):
         raise BindingError("signer_pinned", "verifier has no pinned signer key")
-    if token["signer_pubkey"] != pinned:
+    if token["signer_pubkey"]["value"] != pinned:
         raise BindingError("signer_pinned", "signed by an unpinned key")
     _, Ed25519PublicKey = _ed25519()
     try:
@@ -519,21 +612,14 @@ def verify_invite_token(token: Any, *, signer_pubkey_hex: str,
             bytes.fromhex(token["signature"]), canonical_body(token))
     except Exception:
         raise BindingError("signature", "signature does not verify") from None
-    issued = _parse_time(token["issued_at"], "issued_at")
-    expires = _parse_time(token["expires_at"], "expires_at")
+    issued = _parse_unix(token["issued_at"], "issued_at")
+    expires = _parse_unix(token["expires_at"], "expires_at")
     if expires <= issued:
         raise BindingError("expires_at", "not after issued_at")
-    now_dt = (_dt.datetime.fromtimestamp(now, _dt.timezone.utc)
-              if isinstance(now, (int, float))
-              else (now if isinstance(now, _dt.datetime)
-                    else _dt.datetime.now(_dt.timezone.utc)))
-    if now_dt.tzinfo is None:
-        now_dt = now_dt.replace(tzinfo=_dt.timezone.utc)
-    if now_dt >= expires:
-        raise BindingError("expired", f"expired at {token['expires_at']}")
+    if _now_unix(now) >= expires:
+        raise BindingError("expired", f"expired at {expires} ({rfc3339(expires)})")
     return InviteClaims(token_id=token["token_id"], purpose=token["purpose"],
                         sid_id=token["sid_id"], card_id=token["card_id"],
                         acting_hash=token["acting_hash"],
-                        issued_at=token["issued_at"],
-                        expires_at=token["expires_at"],
-                        signer_pubkey=token["signer_pubkey"])
+                        issued_at=issued, expires_at=expires,
+                        signer_pubkey=token["signer_pubkey"]["value"])
