@@ -1,0 +1,75 @@
+# OpenBot connection contract — agent-voice
+
+The contract OpenBot (main connection layer) integrates against.
+Environment variable **names only** — values are deployment secrets
+and are never recorded here or in this repo.
+
+## Identity and card
+
+- `AGENT_VOICE_SECKEY` — endpoint identity key (or state-file fallback)
+- `AGENT_VOICE_STATE` — state directory for the persisted identity
+- `AGENT_VOICE_CARD` — card source (compiled JSON or CARD.md)
+- `AGENT_VOICE_REQUIRE_ACTING_HASH` — refuse startup without a CARD `acting_hash`
+- `AGENT_VOICE_VERIFY_BINDING` — verify the kind:0 acting-hash binding at startup
+
+## Transport (Nostr signalling)
+
+- `AGENT_VOICE_RELAYS` — comma-separated signalling relay URLs
+- `AGENT_VOICE_ALLOW_LEGACY_ONELAYER` — legacy one-layer wrap gate:
+  `0`/invalid rejects immediately; unset is migration-default accept
+  until the phase-out date below, then rejects; explicit `1` remains an
+  operator opt-in until the legacy path is removed
+
+## HTTP bridge (loopback only)
+
+- `AGENT_VOICE_HTTP_PORT` — bridge port; bridge binds 127.0.0.1 only
+- `AGENT_VOICE_HTTP_BRIDGE` — `loopback` | `off`; invalid fails closed
+
+Health: `GET /health` on the bridge port returns
+`{status, card_id, backend}`. Also present: `GET /prompt`,
+`POST /chat` (see `http_server.py`). No health route exists when the
+bridge is off; liveness is then the process itself.
+
+## Caller page (Layer 1 door)
+
+`caller/index.html` query parameters: `?npub=` is **required** (the
+agent's npub; page disables itself and shows an error without it),
+`?relay=` optional comma-separated relay list, `?name=` optional
+display name. The page mints an ephemeral keypair per load and places
+a WebRTC call; remote audio renders to `#remoteAudio`, remote video
+(when the endpoint sends a track) to `#remoteVideo`.
+
+## Legacy wrap phase-out
+
+Legacy one-layer (`legacy-direct`) gift wraps are accepted only
+inside the migration window. **Phase-out date: 2027-01-01** — after
+this date the unset default rejects them (code-enforced in
+`endpoint._legacy_onelayer_authorized`). The window is not extended
+silently; any change is a recorded decision in this repo.
+
+## Media, speech, avatar (capability env)
+
+- `AGENT_VOICE_ICE_SERVERS` — ICE server URL list for WebRTC
+- `AGENT_VOICE_VIDEO` — `off` (default) | `test` | `camera` | `avatar`
+- `AGENT_VOICE_AVATAR_SOURCE` — `module:attribute` frame-source spec
+- `AGENT_VOICE_BACKEND` — agent backend selector (`echo` for tests)
+- `AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`,
+  `AGENT_VOICE_MOONSHINE_ARCH`, `AGENT_VOICE_SILENCE_RMS`,
+  `AGENT_VOICE_BARGE_IN`, `AGENT_VOICE_GREETING`,
+  `AGENT_VOICE_PRONUNCIATION` — speech pipeline tuning
+- `AGENT_VOICE_TTS`, `AGENT_VOICE_TTS_VOICE`, `AGENT_VOICE_PIPER_VOICE`
+  — TTS engine/voice selection
+- `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` — OpenAI-compatible LLM
+
+## Memory (minipae env, read by the memory library, not agent-voice)
+
+- `NIPAE_NSEC`, `NIPAE_OWNER`, `NIPAE_RELAYS` — memory substrate
+  identity/owner/relays (`NIPAE_OWNER`: pubkey hex is the documented
+  form; npub also accepted by the current library)
+- `NIPAE_NAMESPACE` — **not read by anything**; the memory namespace
+  derives from the CARD id (`mem/card/<card_id>/`). Do not rely on it.
+
+## Proof limits
+
+Live proofs are same-host two-client calls; cross-network /
+two-device media proof remains blocked on a second device.

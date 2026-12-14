@@ -136,6 +136,8 @@ deterministic hash-coloured raster, never a claimed reconstruction;
 real rendering awaits SID's license decision. `sid_character_engine`
 is an optional live-host dependency (not yet in the shared venv).
 
+OpenBot integration contract (env names, health, caller params, legacy phase-out): see [connection-contract.md](connection-contract.md).
+
 ## Configuration (environment)
 
 Core: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`, `AGENT_VOICE_RELAYS`,
