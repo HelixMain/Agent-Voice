@@ -8,7 +8,12 @@ and are never recorded here or in this repo.
 
 - `AGENT_VOICE_SECKEY` — endpoint identity key (or state-file fallback)
 - `AGENT_VOICE_STATE` — state directory for the persisted identity
-- `AGENT_VOICE_CARD` — card source (compiled JSON or CARD.md)
+- `AGENT_VOICE_CARD` — card source (compiled JSON or CARD.md), **required**.
+  Missing, unreadable, empty, unsupported or no-`identity.name` cards refuse
+  startup with exit 2 and a named error (no fabricated greeting). A directly
+  constructed endpoint without a card refuses offers with `refused:card_missing`.
+  Expected for the caller-door contract to be meaningful: a known CARD loaded
+  for the agent npub; the caller page has no card fallback.
 - `AGENT_VOICE_REQUIRE_ACTING_HASH` — refuse startup without a CARD
   `acting_hash`; also refuses calls when the published binding cannot be
   verified (`card_unbound` / `binding_unknown`)
@@ -22,6 +27,7 @@ and are never recorded here or in this repo.
 ## Transport (Nostr signalling)
 
 - `AGENT_VOICE_RELAYS` — comma-separated signalling relay URLs
+  (default `wss://relay.primal.net`, matching the shipped caller page)
 - `AGENT_VOICE_SESSION_GRACE_SECONDS` — how long a dropped peer's session
   is held for a reconnect (default `120`; `0` or any invalid value
   disables recovery, fail closed)
@@ -58,11 +64,18 @@ Session-management proposal for OpenBot: `docs/session-management-contract.md`.
 ## Caller page (Layer 1 door)
 
 `caller/index.html` query parameters: `?npub=` is **required** (the
-agent's npub; page disables itself and shows an error without it),
-`?relay=` optional comma-separated relay list, `?name=` optional
-display name. The page mints an ephemeral keypair per load and places
-a WebRTC call; remote audio renders to `#remoteAudio`, remote video
-(when the endpoint sends a track) to `#remoteVideo`.
+agent's npub; missing gives `Missing ?npub= in URL` and malformed/non-npub
+gives `Invalid ?npub= in URL`, both disabling the Call button),
+`?relay=` optional comma-separated relay list (default
+`wss://relay.primal.net`), `?name=` optional display name. A valid npub
+that no endpoint answers fails closed after 20 s with
+`No answer — unknown or unreachable business (check ?npub= and relay)`
+and tears down the peer connection; a load without a CARD cannot start an
+endpoint. The page mints an ephemeral keypair per load, offers a
+`recvonly` video transceiver alongside microphone audio, and places a
+WebRTC call. Remote audio renders to `#remoteAudio`; when the endpoint
+sends video, `#avatarTile` becomes visible containing `#remoteVideo`, an
+HTML `AI` badge and `AI avatar` caption, and hides again on hangup.
 
 ## Legacy wrap phase-out
 
@@ -75,7 +88,12 @@ silently; any change is a recorded decision in this repo.
 ## Media, speech, avatar (capability env)
 
 - `AGENT_VOICE_ICE_SERVERS` — ICE server URL list for WebRTC
-- `AGENT_VOICE_VIDEO` — `off` (default) | `test` | `camera` | `avatar`
+- `AGENT_VOICE_VIDEO` — `off` (default) | `test` | `camera` | `avatar` |
+  `placeholder` (aliases `mock`, `mocked`). `placeholder` attaches a local
+  320x240, max 12 fps talking orb driven by outbound speech amplitude, with
+  a visible `AI` badge baked into frames and shown on the caller tile. It
+  needs only numpy/aiortc (zero network/model/credits/credentials) and does
+  not replace the optional SID avatar renderer; Nuance Mira was not used.
 - `AGENT_VOICE_AVATAR_SOURCE` — `module:attribute` frame-source spec. Two
   factory shapes are accepted, told apart by signature: zero-argument
   (`sid_render_adapters.delivery:source_from_env`, a rendered clip served by
@@ -106,3 +124,10 @@ silently; any change is a recorded decision in this repo.
 
 Live proofs are same-host two-client calls; cross-network /
 two-device media proof remains blocked on a second device.
+`tools/caller_page_proof.py` additionally proves the shipped page in
+headless Chromium against a real endpoint over `wss://relay.primal.net`
+(known-CARD greeting/STT/reply, decoded avatar tile with AI label and
+movement, clean hangup, and missing/invalid/unknown npub refusals). That
+proof uses `AGENT_VOICE_BACKEND=echo`; CARD grounding of the reply prompt
+is covered by unit tests and the live CARD-derived greeting, not by a live
+paid LLM call.

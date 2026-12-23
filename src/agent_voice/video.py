@@ -10,6 +10,9 @@ Honest capability model — never fake video:
   * ``AGENT_VOICE_VIDEO=avatar`` SID avatar as the remote video source
     via the frame-source interface below; unavailable source = exact
     blocker logged, audio-only continues (never faked).
+  * ``AGENT_VOICE_VIDEO=placeholder`` built-in free mocked/rate-limited
+    animated orb driven by the outbound speech amplitude, with a visible
+    AI badge drawn into the frames. No renderer/model/network/credits.
   * anything else / unset        video off (default, unchanged calls).
 
 Avatar frame-source interface (smallest contract offered to SID,
@@ -31,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import fractions
 import logging
+import math
 import os
 import time
 
@@ -56,6 +60,8 @@ def video_mode() -> str:
         return "camera"
     if raw == "avatar":
         return "avatar"
+    if raw in ("placeholder", "mock", "mocked"):
+        return "placeholder"
     if raw in ("", "off", "0", "false", "no"):
         return "off"
     log.warning("unknown AGENT_VOICE_VIDEO=%r — video off", raw)
@@ -78,6 +84,7 @@ def _avatar_capability() -> tuple[bool, str]:
 def video_capability(probe_camera: bool = False) -> dict:
     _av_ok, _av_detail = _avatar_capability()
     cap = {"video_stack": HAS_VIDEO_STACK, "test_source": HAS_VIDEO_STACK,
+           "placeholder_avatar": HAS_VIDEO_STACK,
            "camera": False, "camera_detail": "not probed",
            "avatar": _av_ok, "avatar_detail": _av_detail}
     if not probe_camera:
@@ -288,6 +295,136 @@ def _source_frame(source, width: int, height: int, pts: int, fps: int):
     """One RGB ndarray frame from a source object/callable, or None."""
     fn = getattr(source, "next_frame", None) or source
     return fn(width, height, pts, fps)
+
+
+class PlaceholderAvatarSource:
+    """Free mocked/rate-limited agent avatar: audio-driven orb + visible AI badge.
+
+    Deliberately a placeholder, never a representation of a real person or a
+    reconstructed likeness. ``level_fn`` returns the current outbound speech
+    amplitude in 0..1 (``QueueAudioTrack.level``); the mouth/orb pulse follows
+    it, so the motion is lip-sync-ish with the agent's actual voice. Frames are
+    drawn locally with numpy only: no model, network request, credential or
+    paid preview. The caller-side tile also carries an HTML AI badge; the
+    badge is drawn into every frame too so a raw video receiver still sees it.
+    """
+
+    _GLYPHS = {
+        "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+        "I": ("11111", "00100", "00100", "00100", "00100", "00100", "11111"),
+    }
+
+    def __init__(self, level_fn=None):
+        self._level_fn = level_fn
+        self.frames = 0
+
+    def _level(self) -> float:
+        if self._level_fn is None:
+            return 0.0
+        try:
+            return max(0.0, min(1.0, float(self._level_fn())))
+        except Exception:
+            return 0.0
+
+    def next_frame(self, width, height, pts, fps):
+        import numpy as np
+        w, h = int(width), int(height)
+        if w < 16 or h < 16:
+            return np.zeros((max(1, h), max(1, w), 3), dtype=np.uint8)
+        arr = np.zeros((h, w, 3), dtype=np.uint8)
+        yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        arr[..., 0] = (14 + 18 * (1 - yy)).astype(np.uint8)
+        arr[..., 1] = (24 + 30 * (1 - yy)).astype(np.uint8)
+        arr[..., 2] = (48 + 55 * (1 - yy)).astype(np.uint8)
+
+        t = float(pts) / max(1.0, float(fps))
+        amp = self._level()
+        idle = 0.5 + 0.5 * math.sin(t * 1.9)
+        energy = max(amp, 0.07 * idle)
+        cx = w * 0.5
+        cy = h * (0.50 + 0.012 * math.sin(t * 1.7))
+        base_r = h * 0.24
+        r = base_r * (0.94 + 0.16 * min(1.0, energy))
+        gy, gx = np.ogrid[:h, :w]
+        dist = np.sqrt((gx - cx) ** 2 + (gy - cy) ** 2)
+
+        # soft outer glow reacts to speech amplitude
+        glow = np.clip(1.0 - np.abs(dist - r) / max(1.0, h * 0.11), 0.0, 1.0)
+        glow_mask = glow > 0
+        g0 = (50 + 90 * energy * glow).astype(np.uint8)
+        g1 = (130 + 70 * energy * glow).astype(np.uint8)
+        g2 = (210 + 30 * energy * glow).astype(np.uint8)
+        arr[..., 0] = np.where(glow_mask, np.maximum(arr[..., 0], g0), arr[..., 0])
+        arr[..., 1] = np.where(glow_mask, np.maximum(arr[..., 1], g1), arr[..., 1])
+        arr[..., 2] = np.where(glow_mask, np.maximum(arr[..., 2], g2), arr[..., 2])
+
+        # orb body
+        orb = dist <= r
+        arr[orb] = (int(64 + 120 * energy), int(146 + 65 * energy),
+                    int(232 - 55 * energy))
+
+        # eyes (blink now and then)
+        blink = (int(t * 10) % 47) == 0
+        eye_r = max(1.0, r * (0.045 if blink else 0.105))
+        for sx in (-0.34, 0.34):
+            ex, ey = cx + sx * r, cy - 0.20 * r
+            em = ((gx - ex) ** 2 + (gy - ey) ** 2) <= eye_r ** 2
+            arr[em] = (15, 23, 42)
+
+        # mouth opens with amplitude: lip-sync-ish placeholder
+        mouth_w = max(2.0, r * 0.42)
+        mouth_h = max(1.0, r * (0.045 + 0.30 * math.sqrt(max(0.0, amp))))
+        mouth = (((gx - cx) / mouth_w) ** 2
+                 + ((gy - (cy + r * 0.34)) / mouth_h) ** 2) <= 1.0
+        arr[mouth] = (15, 23, 42)
+
+        # subtle sound bars flanking the orb
+        for i in range(3):
+            bh = max(1.0, r * (0.12 + 0.55 * amp * (0.55 + 0.45 * abs(
+                math.sin(t * 6.0 + i * 1.1)))))
+            for side in (-1, 1):
+                bx = int(cx + side * (r + h * (0.07 + i * 0.055)))
+                bw = max(1, int(w * 0.012))
+                if 0 <= bx - bw < w:
+                    y0 = int(cy - bh / 2)
+                    y1 = int(cy + bh / 2)
+                    arr[max(0, y0):min(h, max(y0 + 1, y1)), max(0, bx - bw):min(w, bx + bw)] = (
+                        226, 232, 240)
+
+        # Clear visible AI badge, top-left, in every frame
+        s = max(2, min(4, w // 100))
+        pad = s * 2
+        badge_w = pad * 2 + (5 + 2 + 5) * s
+        badge_h = pad * 2 + 7 * s
+        x0, y0 = max(0, s), max(0, s)
+        x1, y1 = min(w, x0 + badge_w), min(h, y0 + badge_h)
+        arr[y0:y1, x0:x1] = (250, 204, 21)
+        tx, ty = x0 + pad, y0 + pad
+        for ch in "AI":
+            for ry, row in enumerate(self._GLYPHS[ch]):
+                for rx, bit in enumerate(row):
+                    if bit == "1":
+                        py0, py1 = ty + ry * s, ty + (ry + 1) * s
+                        px0, px1 = tx + rx * s, tx + (rx + 1) * s
+                        if py0 < h and px0 < w:
+                            arr[py0:min(h, py1), px0:min(w, px1)] = (15, 23, 42)
+            tx += (5 + 2) * s
+
+        self.frames += 1
+        return arr
+
+
+def make_placeholder_track(width: int = 320, height: int = 240, fps: int = 12, *,
+                           audio_level=None) -> AvatarVideoTrack:
+    """Built-in free mocked/rate-limited avatar track (max 12 fps).
+
+    ``audio_level`` is an optional 0..1 callable (usually
+    ``outbound.level``); the orb mouth follows it. Never raises for missing
+    renderer/credits: this is the explicitly labelled placeholder path.
+    """
+    capped_fps = max(1, min(int(fps), 12))
+    return AvatarVideoTrack(PlaceholderAvatarSource(level_fn=audio_level),
+                            width=width, height=height, fps=capped_fps)
 
 
 class AvatarVideoTrack(VideoStreamTrack):

@@ -44,7 +44,11 @@ owns the media endpoint, the pipeline, and the caller page.
 
 ## Card grounding rules
 
-- `AGENT_VOICE_CARD` accepts `card.json` or `CARD.md`.
+- `AGENT_VOICE_CARD` accepts `card.json` or `CARD.md`. It is required: the
+  endpoint refuses to start (exit 2, named error) when it is unset, missing,
+  unreadable, invalid or has no `identity.name`; it never invents a greeting.
+  A directly constructed endpoint without a card also refuses calls with
+  `refused:card_missing` before any media or session object exists.
 - CARD.md: YAML frontmatter plus `<!-- machine:... -->` anchors. Only
   acting-layer anchors are read (`identity_value`, `offering`,
   `policy`, `knowledge`); appendix/provenance anchors are not quotable.
@@ -65,19 +69,28 @@ owns the media endpoint, the pipeline, and the caller page.
 ## Layer 1 door: website QR -> WebRTC (standalone)
 
 `caller/index.html` is the whole browser door: a QR code (generated
-outside this repo) points at the page URL with `?npub=<agent npub>`
-(required), optional `?relay=` (comma-separated, default
-`wss://relay.damus.io`) and `?name=`. On load it mints an ephemeral
-keypair, and on tap gets the microphone, offers WebRTC (STUN, plus
-same-origin `/turn-creds` when served by the HTTP bridge), and
-signals offer/ICE/hangup as kind:1059 gift wraps carrying
+outside this repo; no QR generator is shipped here) points at the page
+URL with `?npub=<agent npub>` (required), optional `?relay=` (comma-separated,
+default `wss://relay.primal.net`, matching the endpoint `DEFAULT_RELAY`) and
+`?name=`. Missing `?npub=` or a malformed/non-npub value disables the Call
+button immediately with `Missing ?npub= in URL` / `Invalid ?npub= in URL`.
+A valid unknown npub rings for 20 seconds, then fails closed with
+`No answer — unknown or unreachable business (check ?npub= and relay)` and
+tears the peer connection down (the endpoint logs no offer for it). On load
+the page mints an ephemeral keypair, and on tap gets the microphone, offers
+WebRTC (STUN, plus same-origin `/turn-creds` when served by the HTTP bridge),
+adds a recvonly video transceiver so the agent's video track can negotiate,
+and signals offer/ICE/hangup as kind:1059 gift wraps carrying
 `{type, call_id, sdp?|candidate?|reason?}` JSON. No mesh and no SIP
 code in this layer. Known migration gap: the page still sends legacy
 one-layer wraps, accepted by the endpoint only inside the P0-1
 migration window (phase-out 2027-01-01); making the page speak proper
 NIP-17 seal/rumor, or extending that window, is a Bino decision.
-Remote media renders into `<audio id=remoteAudio>` and, when the
-endpoint sends a video track, `<video id=remoteVideo>`.
+Remote media renders into `<audio id=remoteAudio>`. When the endpoint
+sends a video track, `<div id=avatarTile>` becomes visible with
+`<video id=remoteVideo>` plus a visible HTML `AI` badge and `AI avatar`
+caption; it is hidden again on hangup. The tile and its label are part of
+the shipped page, not a CSS overlay added only by tests.
 
 ## Signalling sender routing (P0-1)
 
@@ -113,9 +126,19 @@ and `AGENT_VOICE_VERIFY_BINDING=1` (kind:0 binding check at startup).
 Video is optional on the same call/identity via `AGENT_VOICE_VIDEO`:
 `test` attaches a real aiortc test-pattern VideoStreamTrack, `camera`
 attaches a real cv2 camera when a device exists and otherwise logs the
-exact blocker and continues audio-only (video is never faked; the
-default is off). `agent_voice/video.py` reports honest capability via
-`video_capability()`.
+exact blocker and continues audio-only (the default is off).
+`placeholder` (aliases `mock`, `mocked`) is the free mocked/rate-limited
+agent avatar: a locally drawn 320x240, max 12 fps talking orb with eyes,
+sound bars and a mouth driven by the outbound speech amplitude from
+`QueueAudioTrack.level()`, plus a visible yellow `AI` badge baked into
+every frame and the same label on the caller tile. It uses numpy only,
+makes no network/model/credits call, adds a video track only when the
+caller offer has `m=video`, and on any construction error logs and
+continues audio-only. `agent_voice/video.py` reports honest capability
+via `video_capability()` (`placeholder_avatar`). Optional third-party
+Nuance Mira preview was not integrated: the placeholder covers the
+video-call tile with zero spend, while any paid/credit preview remains
+outside this change.
 
 Avatar presentation (SID, routed via Bino): `AGENT_VOICE_VIDEO=avatar`
 attaches an `AvatarVideoTrack` fed by an external frame source with
@@ -140,18 +163,22 @@ OpenBot integration contract (env names, health, caller params, legacy phase-out
 
 ## Configuration (environment)
 
-Core: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`, `AGENT_VOICE_RELAYS`,
-`AGENT_VOICE_ICE_SERVERS` (comma-separated ICE URLs; default
-`stun:stun.l.google.com:19302`; the host-local TURN-creds server at
-127.0.0.1:8788, when present, is prepended)
-(default `wss://omokoda.duckdns.org:3443`), `AGENT_VOICE_CARD`,
-`AGENT_VOICE_BACKEND` (`deepseek` or `echo`), `AGENT_VOICE_HTTP_PORT`, `AGENT_VOICE_HTTP_BRIDGE` (`loopback`|`off`, invalid fails closed). `AGENT_VOICE_ALLOW_LEGACY_ONELAYER` (legacy 1-layer signalling; rejects at 2027-01-01 phase-out).
+Core: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`, `AGENT_VOICE_RELAYS`
+(default `wss://relay.primal.net`), `AGENT_VOICE_ICE_SERVERS`
+(comma-separated ICE URLs; default `stun:stun.l.google.com:19302`; the
+host-local TURN-creds server at 127.0.0.1:8788, when present, is
+prepended), `AGENT_VOICE_CARD` (required), `AGENT_VOICE_BACKEND`
+(`deepseek` or `echo`), `AGENT_VOICE_HTTP_PORT`, `AGENT_VOICE_HTTP_BRIDGE`
+(`loopback`|`off`, invalid fails closed), `AGENT_VOICE_ALLOW_LEGACY_ONELAYER`
+(legacy 1-layer signalling; rejects at 2027-01-01 phase-out).
 Voice: `AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`,
 `AGENT_VOICE_MOONSHINE_ARCH`, `AGENT_VOICE_SILENCE_RMS`,
 `AGENT_VOICE_BARGE_IN`, `AGENT_VOICE_GREETING`, `AGENT_VOICE_TTS`,
 `AGENT_VOICE_TTS_VOICE`, `AGENT_VOICE_PIPER_VOICE`,
-`AGENT_VOICE_PRONUNCIATION`, `AGENT_VOICE_VIDEO` (`off`|`test`|`camera`),
-`AGENT_VOICE_REQUIRE_ACTING_HASH`, `AGENT_VOICE_VERIFY_BINDING`. `AGENT_VOICE_ALLOW_LEGACY_ONELAYER`, `AGENT_VOICE_AVATAR_SOURCE`.
+`AGENT_VOICE_PRONUNCIATION`,
+`AGENT_VOICE_VIDEO` (`off`|`test`|`camera`|`avatar`|`placeholder`),
+`AGENT_VOICE_REQUIRE_ACTING_HASH`, `AGENT_VOICE_VERIFY_BINDING`,
+`AGENT_VOICE_AVATAR_SOURCE`.
 LLM (OpenAI-compatible): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`
 (`DEEPSEEK_API_KEY` also accepted for the deepseek backend).
 
@@ -168,7 +195,10 @@ With dependencies installed and `PYTHONPATH=src`:
 ## Known limits
 
 - Live relay reachability depends on the configured relays; the
-  default relay is a HelixMain host, not a public guarantee.
+  default is public `wss://relay.primal.net`, not a HelixMain host or
+  an uptime guarantee. The TURN example/config under `turn/` keeps a
+  deployment-specific `omokoda.duckdns.org` default and is not used
+  unless its creds service is run.
 - CARD formats newer than 0.2 are refused (fail closed) until the
   parser adopts them; interface changes are coordinated via Bino.
 - The HTTP bridge replies through the same CardGroundedAgent; it is a

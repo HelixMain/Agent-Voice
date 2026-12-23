@@ -72,6 +72,49 @@ Honest notes from the measured runs:
   device, so the analyser tap reads 0 even while media plays. A real
   Firefox on a real machine remains unproven for audible greeting.
 
+## Shipped caller page live proof with placeholder avatar (measured 2026-12-23)
+
+Command (endpoint runtime `/opt/helixmain/venv/bin/python`, Playwright
+`/tmp/av-pw-venv/bin/python`, Chrome for Testing 160.0.8195.19):
+
+```bash
+cd /opt/helixmain/from-sandbox/repos/agent-voice
+PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright \
+  /tmp/av-pw-venv/bin/python tools/caller_page_proof.py \
+  --endpoint-python /opt/helixmain/venv/bin/python \
+  --mic-file /tmp/av-mic-question-spaced.wav \
+  --screenshot-dir /tmp/av-proof-evidence \
+  --state-dir /tmp/av-proof-state \
+  --json-out /tmp/av-proof-evidence/proof.json \
+  --listen-seconds 5 --reply-timeout 110
+```
+
+Recorded caller base:
+`http://127.0.0.1:41117/caller/index.html?npub=npub1n4fd57ng7jg63j7hhngjc6377y007qm8gxsp69q5csf5kcx2s4rqdeqdk8&relay=wss://relay.primal.net`
+(loopback server was stopped after the proof; the command above reproduces
+it with a fresh ephemeral port). Endpoint config: known Santino's Pizza CARD
+fixture, `AGENT_VOICE_VIDEO=placeholder`, `AGENT_VOICE_BACKEND=echo`,
+`AGENT_VOICE_STT_BACKEND=faster-whisper`.
+
+| Scenario | Observed | Verdict |
+|---|---|---|
+| Known `?npub=`, call | connected in 9.93 s; greeting logged from CARD: "Thanks for calling Santino's Pizza! ... Classic Cheese Pizza, Pepperoni Pizza." | **PASS** |
+| Spoken question | endpoint logged `heard: Hello, what do you offer? (rms=6645)` and `says: You said: Hello, what do you offer?` (echo backend, not a live LLM) | **PASS** |
+| Remote audio in browser | 530 analyser samples, 128 loud (>0.03), max RMS 0.2608, 2 bursts, `<audio>` clock advanced 65.52 s; 6 loud samples after the reply was queued | **PASS** |
+| Avatar tile | `#avatarTile` visible at 480x360, decoded video 320x240, HTML `AI` badge visible, `AI avatar` caption, non-black 3072/3072 sampled cells, 43 yellow cells, frame checksums changed between 0.267 s and 2.403 s and again at 63.431 s; speaking screenshot shows open mouth, glow and sound bars | **PASS** |
+| Hangup | status `Call ended`, avatar tile hidden again, session closed, 0 endpoint tracebacks | **PASS** |
+| Missing `?npub=` | status `Missing ?npub= in URL`, Call button disabled | **PASS** |
+| Invalid `?npub=not-an-npub` | status `Invalid ?npub= in URL`, Call button disabled | **PASS** |
+| Unknown valid npub | no answer after 21.29 s -> `No answer — unknown or unreachable business (check ?npub= and relay)`, Call button reset, 0 endpoint offers logged | **PASS** |
+
+Console noise limited to `/turn-creds` + favicon 404s (page falls back to
+STUN-only by design); missing/invalid pages intentionally throw after
+disabling the button so their `pageerror` is `no npub` / `bad npub`.
+Committed artefacts: `docs/evidence/2026-12-23-caller-avatar/proof.json` and
+the five PNG screenshots beside it (`known-card-avatar.png`,
+`known-card-speaking.png`, `missing-npub.png`, `invalid-npub.png`,
+`unknown-npub.png`). `CALLER_PROOF PASS`, exit 0.
+
 ## Honest limitations of this probe
 
 - **Loopback only.** The probe runs on 127.0.0.1. `aioice` never offers
@@ -83,11 +126,12 @@ Honest notes from the measured runs:
 - **Firefox analyser RMS is 0** because a headless Firefox has no audio
   output device, so its `AudioContext` stays `suspended`. The pass rests on
   inbound RTP packets plus the `<audio>` element's clock advancing.
-- **Browser video receive is not proven.** With `--video` the harness offers
-  a canvas video track and the endpoint-side answerer sends a pattern track:
-  negotiation succeeds (`m=video`, BUNDLE 0 1) but aiortc delivers exactly
-  one frame and the browser reports no inbound video. Video *send* from the
-  endpoint is separately proven against an aiortc peer (avatar/test tests)
-  and in live calls. Treat in-browser avatar rendering as unproven.
+- **Browser video receive:** the older harness with `--video` negotiated
+  `m=video` (BUNDLE 0 1) but delivered only one frame and the browser
+  reported no inbound video. As of 2026-12-23 the shipped caller page +
+  `AGENT_VOICE_VIDEO=placeholder` proof above decodes moving 320x240 frames
+  in Chromium and shows the AI-labelled tile; that is Chromium-only.
+  Firefox/WebKit video receive remains unproven, and real SID avatar
+  rendering remains unproven here.
 - **Same host, one machine.** Cross-network and real-device proof stays
   blocked-physical until a second device/network exists.

@@ -57,7 +57,8 @@ Minimum to answer calls:
 
 - `AGENT_VOICE_SECKEY` (or the state file in `AGENT_VOICE_STATE`)
 - `AGENT_VOICE_RELAYS`
-- `AGENT_VOICE_CARD`
+- `AGENT_VOICE_CARD` (required: startup refuses with exit 2 if unset,
+  missing, unreadable, unsupported or lacking `identity.name`)
 - `AGENT_VOICE_BACKEND` (+ `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` for a
   real backend; `echo` for smoke tests)
 
@@ -66,8 +67,9 @@ Optional but commonly set:
 - `AGENT_VOICE_ICE_SERVERS` (unset = Google STUN), `AGENT_VOICE_HTTP_PORT`
   + `AGENT_VOICE_HTTP_BRIDGE=loopback|off`
 - `AGENT_VOICE_SESSION_GRACE_SECONDS`, `AGENT_VOICE_ALLOW_LEGACY_ONELAYER`
-- `AGENT_VOICE_VIDEO=off|test|camera|avatar`, `AGENT_VOICE_AVATAR_SOURCE`,
-  `SID_CLIP_URL`, `SID_CLIP_TOKEN`
+- `AGENT_VOICE_VIDEO=off|test|camera|avatar|placeholder` (aliases
+  `mock|mocked`; `placeholder` is the built-in zero-spend AI-labelled orb),
+  `AGENT_VOICE_AVATAR_SOURCE`, `SID_CLIP_URL`, `SID_CLIP_TOKEN`
 - `AGENT_VOICE_REQUIRE_ACTING_HASH`, `AGENT_VOICE_VERIFY_BINDING`
 
 Full list: `docs/connection-contract.md`.

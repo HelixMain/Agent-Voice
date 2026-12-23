@@ -51,13 +51,14 @@ BINDING_MISMATCH = "binding_mismatch"        # npub claims a different CARD hash
 BINDING_INVALID = "binding_invalid"          # record present, fails verification
 BINDING_UNPINNED = "binding_unpinned"        # record present, no pinned signer
 CARD_UNBOUND = "card_unbound"                # acting_hash required, CARD has none
+CARD_MISSING = "card_missing"                # endpoint has no loaded CARD
 BINDING_UNKNOWN = "binding_unknown"          # acting_hash required, unreachable
 SESSION_OTHER_CALLER = "session_other_caller"  # resume from another identity
 
 ALL_CODES = (
     UNVERIFIED_SENDER, WRONG_SENDER, NO_BINDING, LEGACY_WRAP,
     BINDING_MISMATCH, BINDING_INVALID, BINDING_UNPINNED, CARD_UNBOUND,
-    BINDING_UNKNOWN, SESSION_OTHER_CALLER,
+    CARD_MISSING, BINDING_UNKNOWN, SESSION_OTHER_CALLER,
 )
 
 VERIFY_ENV = "AGENT_VOICE_VERIFY_BINDING"

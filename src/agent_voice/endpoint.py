@@ -211,7 +211,7 @@ def _nip42_event(challenge: str, relay_url: str, seckey: bytes) -> dict:
 
     The relay URL in the AUTH tag MUST match what the relay sees as its own
     URL — which is {scheme}://{Host-header}, NOT the nginx-prefixed path.
-    Strip the path so wss://omokoda.duckdns.org:3443/relay -> wss://omokoda.duckdns.org:3443.
+    Strip the path so wss://relay.example/relay -> wss://relay.example.
     """
     # Strip path: relay_url may have a /relay prefix added by nginx for routing
     # but the relay verifies against scheme+host only (no path).
@@ -571,6 +571,14 @@ class VoiceEndpoint:
             # window) must not spawn a second pc/answer for the same call.
             log.warning(f"duplicate offer for call {sig.call_id[:8]}... ignored")
             return
+        # Fail closed before any media/session object when the endpoint was
+        # built without a CARD: never answer with a generic invented voice.
+        if not isinstance(self.card, dict) or not self.card:
+            await self._refuse(sig.call_id, caller_pubkey,
+                               auth.CARD_MISSING,
+                               "no CARD loaded — refusing to fabricate an identity")
+            self.callers.pop(sig.call_id, None)
+            return
         # CARD identity rule first: a call for a card this npub has not
         # bound (or has bound to a different hash) is refused before a
         # single media object, track or session record is created.
@@ -641,6 +649,7 @@ class VoiceEndpoint:
 
         # GAP-4: attach the voice pipeline to the outbound side
         pipeline = None
+        outbound = None
         try:
             from .pipeline import (QueueAudioTrack,
                                    VoicePipeline,
@@ -686,7 +695,8 @@ class VoiceEndpoint:
         # Test source = real aiortc frames; camera = real device or an
         # honest audio-only continuation with the exact blocker logged.
         from .video import (make_avatar_track, make_camera_track,
-                            TestPatternVideoTrack, video_mode)
+                            make_placeholder_track, TestPatternVideoTrack,
+                            video_mode)
         _vmode = video_mode()
         # aiortc: addTrack before setRemoteDescription only works when the
         # offer actually carries an m=video section; adding a video sender
@@ -699,6 +709,14 @@ class VoiceEndpoint:
             pc.addTrack(TestPatternVideoTrack())
             _video_attached = True
             log.info(f"video test track attached for {sig.call_id[:8]}...")
+        elif _vmode == "placeholder" and _offer_has_video:
+            try:
+                level = outbound.level if outbound is not None else None
+                pc.addTrack(make_placeholder_track(audio_level=level))
+                _video_attached = True
+                log.info(f"placeholder avatar track attached for {sig.call_id[:8]}...")
+            except Exception as e:
+                log.warning("placeholder avatar unavailable, continuing audio-only: %s", e)
         elif _vmode == "avatar" and _offer_has_video:
             try:
                 pc.addTrack(make_avatar_track(card=self.card))

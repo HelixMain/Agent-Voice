@@ -15,7 +15,7 @@ are the smallest shapes proposed for tranche 2.
 | realtime_media: codec negotiation | adapt | SDP offer/answer only, aiortc defaults, no codec preference API (`setRemoteDescription`/`createAnswer`, endpoint.py:456-458) |
 | realtime_media: stream management | adapt | `callers` sender binding, duplicate-offer dedupe, `_close_call` teardown (endpoint.py) |
 | avatar_render: consumer contract | reuse | `next_frame(width,height,pts,fps) -> (h,w,3) uint8 RGB` (video.py AvatarVideoTrack), proven live |
-| avatar_render: SID source 947f9f5 | adapt | genome bound caller-side from CARD (`genome_from_card`, video.py); placeholder hash raster only, renderer license-pending SID-side |
+| avatar_render: SID source 947f9f5 | adapt | genome bound caller-side from CARD (`genome_from_card`, video.py); SID placeholder hash raster pending SID-side license; separate free local `AGENT_VOICE_VIDEO=placeholder` orb (numpy only, amplitude-driven, AI badge, max 12 fps) ships for the video-call tile |
 | video_generation | missing | none. Avatar placeholder is a deterministic raster, not generation; no text/image-to-video path exists in this repo |
 | speech: TTS | reuse | `ChainSynthesizer.synth(text)->PCM16` duck-typed chain, piper -> edge-tts fallback (tts.py:71,101,138,161) |
 | speech: STT | adapt | `Transcriber.transcribe(pcm16k)->str` (pipeline.py:596), moonshine default / faster-whisper fallback via `AGENT_VOICE_STT_BACKEND` (pipeline.py:484) |
@@ -34,19 +34,23 @@ are the smallest shapes proposed for tranche 2.
   real trickle or keep SDP-carried candidates. Also aiortc-specific:
   `addTrack` before `setRemoteDescription` only works when the offer
   carries `m=video` (endpoint.py:401 comment, unit-tested crash).
-- **Hardcoded relays/defaults**: `DEFAULT_RELAY=wss://omokoda.duckdns.org:3443`
-  (__main__.py:37, env-overridable), browser caller default
-  `wss://relay.damus.io` (caller/index.html), `DEFAULT_ICE_SERVERS=
-  [stun:stun.l.google.com:19302]` (endpoint.py:76, env-overridable),
-  host-local TURN creds at `http://127.0.0.1:8788/turn-creds`
-  (endpoint.py:85, always tried first).
+- **Hardcoded relays/defaults**: `DEFAULT_RELAY=wss://relay.primal.net`
+  (`__main__.py:37`, env-overridable), browser caller default
+  `wss://relay.primal.net` (`caller/index.html`, `?relay=`-overridable),
+  `DEFAULT_ICE_SERVERS=[stun:stun.l.google.com:19302]` (`endpoint.py`,
+  env-overridable), host-local TURN creds at
+  `http://127.0.0.1:8788/turn-creds` (`endpoint.py`, always tried first).
+  `turn/` still carries the deployment-specific `omokoda.duckdns.org`
+  TURN default; it is not used unless that creds service is run.
 - **TTS deps**: piper voice resolution (`AGENT_VOICE_PIPER_VOICE`, /opt
   path, bundled fallback, tts.py:39), edge-tts network fallback with
   hardcoded default voice `en-US-AriaNeural` (tts.py:106,172),
   deprecation-prone `import piper` (tts.py:77). STT similarly:
   moonshine env model arch + faster-whisper fallback (pipeline.py:484).
 - **Avatar**: SID engine is optional/lazy and not yet in the shared
-  venv; placeholder-only until SID license decision.
+  venv; SID wiring remains placeholder-only until SID license decision.
+  `AGENT_VOICE_VIDEO=placeholder` is a separate built-in local orb for the
+  video-call tile and creates no SID dependency.
 
 ## Smallest proposed port contracts (tranche 2, not implemented)
 
@@ -82,7 +86,8 @@ env-selected (`AGENT_VOICE_TTS`, `AGENT_VOICE_STT_BACKEND`).
   "avatar_render": {
     "contract": "next_frame(w,h,pts,fps)->uint8 RGB (h,w,3)",
     "source": "sid-character-engine@947f9f5",
-    "modes": ["placeholder-hash-raster"], "renderer": false
+    "modes": ["placeholder-hash-raster", "builtin-placeholder-orb"],
+    "renderer": false
   },
   "video_generation": {"present": false},
   "speech": {

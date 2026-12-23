@@ -406,6 +406,11 @@ class QueueAudioTrack(AudioStreamTrack):
         self._buf = bytearray()
         self._timestamp = 0
         self._start: float | None = None
+        self._level = 0.0  # 0..1 amplitude of the latest 20 ms frame
+
+    def level(self) -> float:
+        """Speech amplitude of the latest frame (drives the placeholder avatar)."""
+        return self._level
 
     def put_pcm(self, pcm: bytes):
         self._buf += pcm
@@ -442,8 +447,10 @@ class QueueAudioTrack(AudioStreamTrack):
         if len(self._buf) >= OUT_BYTES:
             data = bytes(self._buf[:OUT_BYTES])
             del self._buf[:OUT_BYTES]
+            self._level = min(1.0, rms16(data) / 8000.0)
         else:
             data = b'\x00' * OUT_BYTES  # silence keeps RTP stream alive
+            self._level = 0.0
         frame = av.AudioFrame(format="s16", layout="mono", samples=OUT_SAMPLES)
         frame.planes[0].update(data)
         frame.sample_rate = OUT_RATE

@@ -61,8 +61,10 @@ def test_video_capability_shape():
     cap = video_capability()
     assert cap["video_stack"] is HAS_VIDEO_STACK
     assert cap["test_source"] is HAS_VIDEO_STACK
+    assert cap["placeholder_avatar"] is HAS_VIDEO_STACK
     probed = video_capability(probe_camera=True)
-    assert set(probed) == {"video_stack", "test_source", "camera", "camera_detail", "avatar", "avatar_detail"}
+    assert set(probed) == {"video_stack", "test_source", "placeholder_avatar",
+                           "camera", "camera_detail", "avatar", "avatar_detail"}
     if not probed["camera"]:
         assert probed["camera_detail"]  # exact blocker text, never fake
 

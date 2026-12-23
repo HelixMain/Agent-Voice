@@ -126,7 +126,9 @@ Rules the endpoint enforces, all fail-closed:
   the verified inner seal of the gift wrap, always.
 - Never ask for video that no renderer can produce: set
   `AGENT_VOICE_VIDEO=off` (default) and report the blocker through the
-  session event above instead of asking for a placeholder track.
+  session event above. `AGENT_VOICE_VIDEO=placeholder` is a separate explicit
+  opt-in free local AI-labelled orb, never an automatic claim that a SID
+  renderer is present.
 
 ## Open questions for Bino
 

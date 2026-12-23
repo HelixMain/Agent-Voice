@@ -91,6 +91,7 @@ kept in `endpoint.refusals` for inspection.
 | `binding_invalid` | a canonical record fails signature/schema/expiry/door |
 | `binding_unpinned` | a canonical record exists but no signer key is pinned |
 | `card_unbound` | `REQUIRE_ACTING_HASH=1` and the card has no hash |
+| `card_missing` | endpoint was constructed without a loaded CARD (defence in depth; startup already refuses missing CARD) |
 | `binding_unknown` | `REQUIRE_ACTING_HASH=1` and the binding is absent/unreachable |
 | `session_other_caller` | resume of a session by a different pubkey |
 

@@ -1,0 +1,178 @@
+{
+ "ok": true,
+ "relay": "wss://relay.primal.net",
+ "card": "/opt/helixmain/from-sandbox/repos/agent-voice/tests/fixtures/card-0.2-santino.md",
+ "endpoint_python": "/opt/helixmain/venv/bin/python",
+ "state_dir": "/tmp/av-proof-state",
+ "log_path": "/tmp/av-proof-state/endpoint.log",
+ "screenshots": {
+  "known-card-avatar": "/tmp/av-proof-evidence/known-card-avatar.png",
+  "known-card-speaking": "/tmp/av-proof-evidence/known-card-speaking.png",
+  "missing-npub": "/tmp/av-proof-evidence/missing-npub.png",
+  "invalid-npub": "/tmp/av-proof-evidence/invalid-npub.png",
+  "unknown-npub": "/tmp/av-proof-evidence/unknown-npub.png"
+ },
+ "scenarios": {
+  "known_card": {
+   "console_errors": [
+    "Failed to load resource: the server responded with a status of 404 (File not found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (File not found)"
+   ],
+   "page_errors": [],
+   "page_ready": "Tap to call",
+   "connected": true,
+   "status_after_connect": "Connected \u2014 you can talk",
+   "connected_in_s": 9.93,
+   "audio_tap": {
+    "ctx": "running",
+    "readyState": "live",
+    "muted": true
+   },
+   "avatar_first": {
+    "hidden": false,
+    "visible": true,
+    "rect": {
+     "x": 210,
+     "y": 230.75,
+     "w": 480,
+     "h": 360
+    },
+    "badge_text": "AI",
+    "badge_visible": true,
+    "status": "Connected \u2014 you can talk",
+    "videoWidth": 320,
+    "videoHeight": 240,
+    "readyState": 4,
+    "paused": false,
+    "currentTime": 0.267,
+    "sample": {
+     "r": 61.17,
+     "g": 86.77,
+     "b": 112.62,
+     "nonblack": 3072,
+     "yellow": 43,
+     "checksum": 2970495073
+    }
+   },
+   "avatar_after": {
+    "hidden": false,
+    "visible": true,
+    "rect": {
+     "x": 210,
+     "y": 230.75,
+     "w": 480,
+     "h": 360
+    },
+    "badge_text": "AI",
+    "badge_visible": true,
+    "status": "Connected \u2014 you can talk",
+    "videoWidth": 320,
+    "videoHeight": 240,
+    "readyState": 4,
+    "paused": false,
+    "currentTime": 2.403,
+    "sample": {
+     "r": 55.04,
+     "g": 81.46,
+     "b": 111.66,
+     "nonblack": 3072,
+     "yellow": 43,
+     "checksum": 2618364683
+    }
+   },
+   "screenshot": "/tmp/av-proof-evidence/known-card-avatar.png",
+   "reply_audio_loud_samples": 6,
+   "avatar_during_reply": {
+    "hidden": false,
+    "visible": true,
+    "rect": {
+     "x": 210,
+     "y": 230.75,
+     "w": 480,
+     "h": 360
+    },
+    "badge_text": "AI",
+    "badge_visible": true,
+    "status": "Connected \u2014 you can talk",
+    "videoWidth": 320,
+    "videoHeight": 240,
+    "readyState": 4,
+    "paused": false,
+    "currentTime": 63.431,
+    "sample": {
+     "r": 52.15,
+     "g": 79.35,
+     "b": 111.42,
+     "nonblack": 3072,
+     "yellow": 43,
+     "checksum": 3508805433
+    }
+   },
+   "speaking_screenshot": "/tmp/av-proof-evidence/known-card-speaking.png",
+   "rms": {
+    "samples": 530,
+    "loud": 128,
+    "max_rms": 0.2608,
+    "bursts": 2,
+    "clock_advance_s": 65.52
+   },
+   "heard": true,
+   "status_after_hangup": "Call ended",
+   "hangup_clean": true,
+   "tile_hidden_after_hangup": true,
+   "greets_lines": [
+    "2026-12-23 07:15:12,511 INFO agent_voice.pipeline: [npub1n4fd57ng7jg] greets: Thanks for calling Santino's Pizza! Family owned and operated since 1970. We can help with Classic Cheese Pizza, Pepperoni Pizza. How can I help you today?"
+   ],
+   "greeting_grounded": true,
+   "greeting_logged": true,
+   "heard_lines": [
+    "2026-12-23 07:16:05,669 INFO agent_voice.pipeline: [npub1n4fd57ng7jg] heard: Hello, what do you offer? (rms=6645)"
+   ],
+   "says_lines": [
+    "2026-12-23 07:16:05,734 INFO agent_voice.pipeline: [npub1n4fd57ng7jg] says: You said: Hello, what do you offer?"
+   ],
+   "endpoint_tracebacks": 0
+  },
+  "missing_npub": {
+   "status": "Missing ?npub= in URL",
+   "button_disabled": true,
+   "console_errors": [],
+   "page_errors": [
+    "no npub"
+   ],
+   "screenshot": "/tmp/av-proof-evidence/missing-npub.png"
+  },
+  "invalid_npub": {
+   "status": "Invalid ?npub= in URL",
+   "button_disabled": true,
+   "console_errors": [],
+   "page_errors": [
+    "bad npub"
+   ],
+   "screenshot": "/tmp/av-proof-evidence/invalid-npub.png"
+  },
+  "unknown_npub": {
+   "status": "No answer \u2014 unknown or unreachable business (check ?npub= and relay)",
+   "button_text": "\ud83d\udcde Call",
+   "button_disabled": false,
+   "waited_s": 21.29,
+   "console_errors": [
+    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+   ],
+   "page_errors": [],
+   "endpoint_offers_logged": 0,
+   "screenshot": "/tmp/av-proof-evidence/unknown-npub.png"
+  }
+ },
+ "npub": "npub1n4fd57ng7jg63j7hhngjc6377y007qm8gxsp69q5csf5kcx2s4rqdeqdk8",
+ "unknown_npub": "npub106dagux7q2y32wx5g0csst74gpchy24y4t25lne5cmvrkjhr5w9sh6ryq5",
+ "base_url": "http://127.0.0.1:41117/caller/index.html",
+ "known_url": "http://127.0.0.1:41117/caller/index.html?npub=npub1n4fd57ng7jg63j7hhngjc6377y007qm8gxsp69q5csf5kcx2s4rqdeqdk8&relay=wss://relay.primal.net",
+ "chromium": "/root/.cache/ms-playwright/chromium-1259/chrome-linux64/chrome",
+ "avatar_ok": true,
+ "talk_ok": true,
+ "fail_closed_ok": true,
+ "greeting_logged": true,
+ "greeting_grounded": true
+}

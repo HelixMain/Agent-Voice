@@ -5,7 +5,7 @@ Config (env):
                          state file, or generated once and persisted there.
     AGENT_VOICE_STATE    state dir (default: ~/.agent-voice)
     AGENT_VOICE_RELAYS   comma-separated relay URLs
-                         (default: wss://omokoda.duckdns.org:3443)
+                         (default: wss://relay.primal.net)
     AGENT_VOICE_CARD     path to card.json or CARD.md. CARD.md machine anchors
                          are read into the same acting-layer card used to ground
                          the voice prompt.
@@ -34,7 +34,7 @@ from pathlib import Path
 
 log = logging.getLogger("agent_voice")
 
-DEFAULT_RELAY = "wss://omokoda.duckdns.org:3443"
+DEFAULT_RELAY = "wss://relay.primal.net"
 
 
 def _http_bridge_decision(port_env: str) -> tuple[bool, str]:
@@ -245,6 +245,42 @@ def _load_card(card_path: str) -> dict:
     return card
 
 
+class CardConfigError(ValueError):
+    """A deployment must name a usable CARD before the endpoint may answer."""
+
+
+def load_required_card(card_path: str | None) -> dict:
+    """Load the configured CARD or refuse by name (fail closed).
+
+    There is no generic fallback identity: a missing, unreadable, empty or
+    unsupported card must stop startup instead of letting a call hear an
+    invented greeting or an ungrounded answer.  The caller page only sends
+    callers to an npub whose endpoint was configured with a real CARD.
+    """
+    path = (card_path or "").strip()
+    if not path:
+        raise CardConfigError(
+            "AGENT_VOICE_CARD is not set: a known CARD is required "
+            "(no fabricated greeting)")
+    try:
+        card = _load_card(path)
+    except FileNotFoundError:
+        raise CardConfigError(f"CARD file not found: {path}") from None
+    except IsADirectoryError:
+        raise CardConfigError(f"CARD path is a directory: {path}") from None
+    except Exception as exc:
+        raise CardConfigError(f"cannot load CARD at {path}: {exc}") from exc
+    if not isinstance(card, dict) or not card:
+        raise CardConfigError(f"CARD at {path} is empty or not an object")
+    ident = card.get("identity")
+    name = ident.get("name") if isinstance(ident, dict) else None
+    if not str(name or "").strip():
+        raise CardConfigError(
+            f"CARD at {path} has no identity.name: cannot build a "
+            "CARD-grounded greeting")
+    return card
+
+
 async def _main() -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -278,15 +314,18 @@ async def _main() -> int:
               os.environ.get("AGENT_VOICE_RELAYS", DEFAULT_RELAY).split(",")
               if r.strip()]
 
-    card: dict | None = None
-    card_path = os.environ.get("AGENT_VOICE_CARD")
-    if card_path:
-        card = _load_card(card_path)
-        card_type = "json" if card_path.endswith(".json") else "md"
-        has_offerings = bool(card.get("offerings"))
-        log.info("card loaded from %s (%s) — offerings: %s",
-                 card_path, card_type,
-                 len(card.get("offerings", [])) if has_offerings else "none")
+    card_path = (os.environ.get("AGENT_VOICE_CARD") or "").strip()
+    try:
+        card = load_required_card(card_path)
+    except CardConfigError as exc:
+        print(f"agent-voice: {exc} — refusing to start (fail closed)",
+              file=sys.stderr)
+        return 2
+    card_type = "json" if card_path.endswith(".json") else "md"
+    has_offerings = bool(card.get("offerings"))
+    log.info("card loaded from %s (%s) — offerings: %s",
+             card_path, card_type,
+             len(card.get("offerings", [])) if has_offerings else "none")
 
     backend = os.environ.get("AGENT_VOICE_BACKEND", "deepseek")
 

@@ -42,7 +42,7 @@ risk_profile = "default"
 [channels.nostr.helix]
 enabled = true
 private_key = "${HELIX_NOSTR_SK_HEX}"   # hex 32-byte secp256k1 secret key
-relays = ["wss://omokoda.duckdns.org:3443"]
+relays = ["wss://relay.primal.net"]
 
 [peer_groups.helix_trusted]
 channel = "nostr.helix"

@@ -12,6 +12,16 @@
   #callBtn:disabled { background: #999; cursor: default; }
   #status { margin: 1em; color: #666; min-height: 1.5em; }
   #bizName { margin-bottom: 0.2em; }
+  #avatarTile { position: relative; display: inline-block; width: 100%; max-width: 100%;
+                margin-top: 1em; border-radius: 0.5em; overflow: hidden; background: #0f172a;
+                aspect-ratio: 4 / 3; }
+  #avatarTile[hidden] { display: none; }
+  #remoteVideo { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .aiBadge { position: absolute; top: 0.6em; left: 0.6em; background: #facc15; color: #0f172a;
+             font-weight: 800; font-size: 0.9em; padding: 0.2em 0.55em; border-radius: 0.35em;
+             letter-spacing: 0.05em; }
+  .avatarCaption { position: absolute; right: 0.5em; bottom: 0.5em; background: rgba(15,23,42,.78);
+                   color: #e2e8f0; font-size: 0.7em; padding: 0.2em 0.5em; border-radius: 0.3em; }
 </style>
 </head>
 <body>
@@ -19,18 +29,24 @@
 <div id="status">Tap to call</div>
 <button id="callBtn">📞 Call</button>
 <audio id="remoteAudio" autoplay playsinline></audio>
-<video id="remoteVideo" autoplay playsinline muted hidden style="max-width:100%;margin-top:1em;border-radius:0.5em"></video>
+<div id="avatarTile" hidden>
+  <video id="remoteVideo" autoplay playsinline muted></video>
+  <span class="aiBadge" aria-label="AI avatar">AI</span>
+  <span class="avatarCaption">AI avatar</span>
+</div>
 
 <script type="importmap">
 { "imports": { "nostr-tools": "https://cdn.jsdelivr.net/npm/nostr-tools@2.10.4/+esm" } }
 </script>
 <script type="module">
 import { generateSecretKey, getPublicKey, finalizeEvent, nip19, nip44, SimplePool } from 'nostr-tools';
+window.__callerModuleStarted = true;
 
 const params = new URLSearchParams(location.search);
 const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
 const agentNpub = params.get('npub');
-const relayUrls = (params.get('relay') || 'wss://relay.damus.io').split(',');
+const relayUrls = (params.get('relay') || 'wss://relay.primal.net').split(',')
+  .map(r => r.trim()).filter(Boolean);
 const bizName = params.get('name') || 'AI Front Desk';
 document.getElementById('bizName').textContent = bizName;
 
@@ -60,17 +76,32 @@ const status = document.getElementById('status');
 const btn = document.getElementById('callBtn');
 const remoteAudio = document.getElementById('remoteAudio');
 const remoteVideo = document.getElementById('remoteVideo');
+const avatarTile = document.getElementById('avatarTile');
 const setStatus = t => { status.textContent = t; };
 
 if (!agentNpub) { setStatus('Missing ?npub= in URL'); btn.disabled = true; throw new Error('no npub'); }
-const agentPubkey = nip19.decode(agentNpub).data;
+let agentPubkey;
+try {
+  const decoded = nip19.decode(agentNpub);
+  if (decoded.type !== 'npub' || !/^[0-9a-f]{64}$/.test(String(decoded.data || ''))) {
+    throw new Error('not an npub');
+  }
+  agentPubkey = decoded.data;
+} catch (e) {
+  setStatus('Invalid ?npub= in URL');
+  btn.disabled = true;
+  throw new Error('bad npub');
+}
 
 const pool = new SimplePool();
 let pc = null, callId = null, sub = null, hungUp = false;
 let stream = null;              // microphone, kept across reconnects
 let sessionId = null;           // handed to us by the agent in the answer
 let resumeAttempts = 0;
+let answered = false;
+let ringTimer = null;
 const MAX_RESUME_ATTEMPTS = 3;
+const RING_TIMEOUT_MS = 20000;
 const mySeckey = generateSecretKey();
 const myPubkey = getPublicKey(mySeckey);
 
@@ -105,6 +136,7 @@ const REFUSAL_TEXT = {
   binding_mismatch: 'The agent is not published as the business on this link.',
   card_unbound: 'The agent is not ready to take calls yet.',
   binding_unknown: 'The agent could not confirm its business identity.',
+  card_missing: 'The agent has no business card loaded and cannot take calls.',
   session_other_caller: 'That session belongs to another caller.',
   invite_absent: 'This call needs an invitation link.',
   invite_malformed: 'That invitation link is not readable.',
@@ -131,9 +163,16 @@ function newCallId() {
 async function buildIceServers() {
   const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
   try {
-    const c = await (await fetch('/turn-creds', { cache: 'no-store' })).json();
-    (Array.isArray(c.urls) ? c.urls : [c.urls]).forEach(u =>
-      iceServers.push({ urls: u, username: c.username, credential: c.credential }));
+    const resp = await fetch('/turn-creds', { cache: 'no-store' });
+    if (!resp.ok) throw new Error('turn-creds HTTP ' + resp.status);
+    const c = await resp.json();
+    const urls = (Array.isArray(c.urls) ? c.urls : [c.urls])
+      .filter(u => typeof u === 'string' && u.trim());
+    if (urls.length && typeof c.username === 'string'
+        && typeof c.credential === 'string') {
+      urls.forEach(u => iceServers.push({ urls: u, username: c.username,
+                                          credential: c.credential }));
+    }
   } catch (e) { console.warn('TURN creds fetch failed, STUN-only:', e); }
   return iceServers;
 }
@@ -148,6 +187,8 @@ function subscribeSignals() {
         try { sig = decryptSignal(ev); } catch { return; }
         if (sig.call_id !== callId) return;
         if (sig.type === 'answer') {
+          answered = true;
+          clearRingTimer();
           // The agent names the session so a drop can resume it, not restart it.
           if (typeof sig.reason === 'string' && sig.reason.startsWith('session:')) {
             sessionId = sig.reason.slice('session:'.length);
@@ -170,17 +211,37 @@ function subscribeSignals() {
       }});
 }
 
+// Unknown/missing CARD or a dead relay leaves a caller ringing forever.
+// Fail closed with a clear status and tear the peer connection down.
+function clearRingTimer() {
+  if (ringTimer) { clearTimeout(ringTimer); ringTimer = null; }
+}
+function armRingTimer() {
+  clearRingTimer();
+  ringTimer = setTimeout(() => {
+    ringTimer = null;
+    if (hungUp || answered || !pc) return;
+    hungUp = true;
+    cleanup();
+    setStatus('No answer — unknown or unreachable business (check ?npub= and relay)');
+  }, RING_TIMEOUT_MS);
+}
+
 // Open (or reopen) the peer connection. resuming=true sends the session id, so
 // the agent continues the same session: same conversation, no repeated greeting.
 async function openPeer(resuming) {
   if (hungUp) return;
   callId = newCallId();
+  answered = false;
   pc = new RTCPeerConnection({ iceServers: await buildIceServers() });
   stream.getTracks().forEach(t => pc.addTrack(t, stream));
+  // Ask the agent for its avatar/video track. recvonly never sends our camera:
+  // the endpoint only attaches video when the offer carries m=video.
+  pc.addTransceiver('video', { direction: 'recvonly' });
   pc.ontrack = e => {
     if (e.track.kind === 'video') {
       remoteVideo.srcObject = e.streams[0];
-      remoteVideo.hidden = false;
+      avatarTile.hidden = false;
     } else {
       remoteAudio.srcObject = e.streams[0];
     }
@@ -200,6 +261,7 @@ async function openPeer(resuming) {
   if (inviteToken) extra.invite = inviteToken;
   if (resuming && sessionId) extra.reason = 'resume:' + sessionId;
   setStatus(resuming ? 'Reconnecting…' : 'Ringing…');
+  armRingTimer();
   await sendSignal('offer', extra);
 }
 
@@ -244,13 +306,15 @@ async function hangup() {
 }
 
 function cleanup() {
+  clearRingTimer();
   sub?.close(); sub = null;
   pc?.close(); pc = null;
   stream?.getTracks().forEach(t => t.stop()); stream = null;
-  remoteVideo.srcObject = null; remoteVideo.hidden = true;
+  avatarTile.hidden = true;
+  remoteVideo.srcObject = null;
   btn.textContent = '📞 Call';
   btn.classList.remove('hangup');
-  hungUp = false; sessionId = null; resumeAttempts = 0;
+  hungUp = false; sessionId = null; resumeAttempts = 0; answered = false;
 }
 window.addEventListener('beforeunload', () => { if (pc) sendSignal('hangup', { reason: 'page close' }).catch(()=>{}); });
 </script>
