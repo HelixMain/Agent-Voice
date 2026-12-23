@@ -71,7 +71,7 @@ docs/evidence/        Committed proof artefacts (caller live proof)
 tests/                pytest suite + standalone smoke tests
 tools/check_pronunciation.py  Phoneme check (needs the Piper model)
 tools/caller_page_proof.py    Live browser proof: known CARD + avatar + refusals
-LICENSE.DECISION-OWED.md      Open license decision flag (no license chosen)
+LICENSE-DECISION.md           License decision record (proprietary)
 ```
 
 ## Run
@@ -151,9 +151,5 @@ workspace).
 
 ## License
 
-**Decision owed.** This repo currently has no `LICENSE` file and the legacy
-line `Private — HelixMain IP.` remains unresolved. No license has been chosen
-by this change. Bino/owner must decide the license text and whether to remove
-or replace that notice; see [LICENSE.DECISION-OWED.md](LICENSE.DECISION-OWED.md).
-Do not treat this README or the repository as granting a license until that
-decision is recorded.
+Proprietary — all rights reserved by HelixMain. See [`LICENSE`](LICENSE) and
+[`LICENSE-DECISION.md`](LICENSE-DECISION.md).

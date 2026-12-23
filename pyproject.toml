@@ -7,6 +7,7 @@ name = "agent-voice"
 version = "0.1.0"
 description = "Sovereign Nostr-signaled WebRTC voice endpoint"
 requires-python = ">=3.11"
+license = {text = "Proprietary"}
 dependencies = [
     "aiortc>=1.9.0",
     "websockets>=14.0",
