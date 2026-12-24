@@ -763,30 +763,55 @@ class VoicePipeline:
                 log.info(f"[{self.bot_name}] barge-in: caller spoke over the agent "
                          f"— stopped {dropped:.1f}s of speech")
             loop = asyncio.get_running_loop()
+            t_turn = time.perf_counter()
             try:
+                t_stt = time.perf_counter()
                 text = await loop.run_in_executor(
                     None, self.stt.transcribe, pcm16k)
+                stt_ms = (time.perf_counter() - t_stt) * 1000
             except Exception as e:
                 log.warning(f"[{self.bot_name}] STT failed: {e}")
                 return
             if not text:
                 return
-            log.info(f"[{self.bot_name}] heard: {text} (rms={level:.0f})")
+            log.info(f"[{self.bot_name}] heard: {text} (rms={level:.0f}, stt_ms={stt_ms:.0f})")
             try:
+                t_llm = time.perf_counter()
                 reply = await loop.run_in_executor(None, self.agent.reply, text)
+                llm_ms = (time.perf_counter() - t_llm) * 1000
             except Exception as e:
                 log.warning(f"[{self.bot_name}] agent failed: {e}")
                 return
             if not reply:
                 return
-            log.info(f"[{self.bot_name}] says: {reply}")
+            log.info(f"[{self.bot_name}] says: {reply} (llm_ms={llm_ms:.0f})")
             self._remember_turn(text, reply)
             try:
-                pcm48 = await self.tts.synth(reply)
-            except Exception as e:
-                log.warning(f"[{self.bot_name}] TTS failed: {e}")
-                return
-            self.outbound.put_pcm(pcm48)
+                from .tts import split_sentences
+                chunks = split_sentences(reply) or [reply]
+            except Exception:
+                chunks = [reply]
+            tts_ttfa_ms = None
+            t_tts = time.perf_counter()
+            for idx, chunk in enumerate(chunks):
+                try:
+                    pcm48 = await self.tts.synth(chunk)
+                except Exception as e:
+                    log.warning(f"[{self.bot_name}] TTS failed (chunk {idx+1}/{len(chunks)}): {e}")
+                    if idx == 0:
+                        return
+                    break
+                if pcm48:
+                    if tts_ttfa_ms is None:
+                        tts_ttfa_ms = (time.perf_counter() - t_tts) * 1000
+                    self.outbound.put_pcm(pcm48)
+            total_ms = (time.perf_counter() - t_turn) * 1000
+            log.info(
+                f"[{self.bot_name}] turn timing: stt_ms={stt_ms:.0f} llm_ms={llm_ms:.0f} "
+                f"tts_ttfa_ms={tts_ttfa_ms if tts_ttfa_ms is not None else -1:.0f} "
+                f"total_ms={total_ms:.0f} chunks={len(chunks)} "
+                f"tts={getattr(self.tts, 'name', type(self.tts).__name__)}"
+            )
 
     def _remember_turn(self, user: str, assistant: str) -> None:
         """Keep a finished turn for the session (survives a reconnect)."""

@@ -14,14 +14,30 @@ from __future__ import annotations
 import asyncio
 import fractions
 import io
+import json
 import logging
 import os
+import re
 import time
+import urllib.request
 from pathlib import Path
 
 from .pronunciation import normalize
 
 log = logging.getLogger(__name__)
+
+_SENT_BOUNDARY = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])")
+DEFAULT_CARTESIA_VOICE_ID = "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4"  # Skylar (US customer care)
+DEFAULT_CARTESIA_MODEL = "sonic-2"
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split a reply into speakable sentences so TTS can start on sentence 1."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    parts = [p.strip() for p in _SENT_BOUNDARY.split(cleaned) if p.strip()]
+    return parts or [cleaned]
 
 try:
     import av
@@ -135,6 +151,46 @@ class EdgeSynthesizer:
         return await loop.run_in_executor(None, self._synth_blocking, text)
 
 
+class CartesiaSynthesizer:
+    """Cartesia neural TTS -> 48 kHz mono s16 PCM (used only when CARTESIA_API_KEY is set)."""
+
+    name = "cartesia"
+
+    def __init__(self, api_key: str, voice_id: str = DEFAULT_CARTESIA_VOICE_ID,
+                 model_id: str = DEFAULT_CARTESIA_MODEL):
+        self.api_key = api_key
+        self.voice_id = voice_id
+        self.model_id = model_id
+
+    def _synth_blocking(self, text: str) -> bytes:
+        payload = json.dumps({
+            "model_id": self.model_id,
+            "transcript": text,
+            "voice": {"mode": "id", "id": self.voice_id},
+            "output_format": {
+                "container": "raw",
+                "encoding": "pcm_s16le",
+                "sample_rate": OUT_RATE,
+            },
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.cartesia.ai/tts/bytes",
+            data=payload,
+            headers={
+                "X-API-Key": self.api_key,
+                "Cartesia-Version": "2024-06-10",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.read()
+
+    async def synth(self, text: str) -> bytes:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._synth_blocking, text)
+
+
 class ChainSynthesizer:
     """Try each synthesizer in order; the first non-empty PCM wins."""
 
@@ -161,9 +217,12 @@ class ChainSynthesizer:
 def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
     """Build the synthesizer chain.
 
-    AGENT_VOICE_TTS        auto (default) | piper | edge
+    AGENT_VOICE_TTS        auto (default) | cartesia | piper | edge
     AGENT_VOICE_PIPER_VOICE  path to a .onnx voice (default below)
     AGENT_VOICE_TTS_VOICE    edge-tts voice name (fallback)
+    CARTESIA_API_KEY         enables Cartesia neural voice first (when auto|cartesia)
+    CARTESIA_VOICE_ID        Cartesia voice UUID (default: Skylar)
+    CARTESIA_MODEL           Cartesia model id (default: sonic-2)
     """
     prefer = (prefer if prefer is not None
               else os.environ.get("AGENT_VOICE_TTS", "auto")).lower()
@@ -172,6 +231,18 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
                   or os.environ.get("AGENT_VOICE_TTS_VOICE", "en-US-AriaNeural"))
 
     parts = []
+    cartesia_key = os.environ.get("CARTESIA_API_KEY", "").strip()
+    if prefer in ("auto", "cartesia") and cartesia_key:
+        parts.append(CartesiaSynthesizer(
+            api_key=cartesia_key,
+            voice_id=os.environ.get("CARTESIA_VOICE_ID", DEFAULT_CARTESIA_VOICE_ID).strip()
+            or DEFAULT_CARTESIA_VOICE_ID,
+            model_id=os.environ.get("CARTESIA_MODEL", DEFAULT_CARTESIA_MODEL).strip()
+            or DEFAULT_CARTESIA_MODEL,
+        ))
+    elif prefer == "cartesia":
+        raise RuntimeError("AGENT_VOICE_TTS=cartesia but CARTESIA_API_KEY is unset")
+
     if prefer in ("auto", "piper"):
         if os.path.exists(model):
             try:

@@ -100,6 +100,7 @@ let sessionId = null;           // handed to us by the agent in the answer
 let resumeAttempts = 0;
 let answered = false;
 let ringTimer = null;
+const callTiming = window.__lastCallTiming = { offerSentAt: null, answerAt: null, connectedAt: null, firstAudioAt: null, firstVideoAt: null };
 const MAX_RESUME_ATTEMPTS = 3;
 const RING_TIMEOUT_MS = 20000;
 const mySeckey = generateSecretKey();
@@ -188,6 +189,8 @@ function subscribeSignals() {
         if (sig.call_id !== callId) return;
         if (sig.type === 'answer') {
           answered = true;
+          callTiming.answerAt = performance.now();
+          if (callTiming.offerSentAt != null) console.debug('signal_answer_ms', Math.round(callTiming.answerAt - callTiming.offerSentAt));
           clearRingTimer();
           // The agent names the session so a drop can resume it, not restart it.
           if (typeof sig.reason === 'string' && sig.reason.startsWith('session:')) {
@@ -240,9 +243,11 @@ async function openPeer(resuming) {
   pc.addTransceiver('video', { direction: 'recvonly' });
   pc.ontrack = e => {
     if (e.track.kind === 'video') {
+      if (callTiming.firstVideoAt == null) callTiming.firstVideoAt = performance.now();
       remoteVideo.srcObject = e.streams[0];
       avatarTile.hidden = false;
     } else {
+      if (callTiming.firstAudioAt == null) callTiming.firstAudioAt = performance.now();
       remoteAudio.srcObject = e.streams[0];
     }
   };
@@ -251,7 +256,12 @@ async function openPeer(resuming) {
   };
   pc.onconnectionstatechange = () => {
     const state = pc.connectionState;
-    if (state === 'connected') { resumeAttempts = 0; setStatus('Connected — you can talk'); }
+    if (state === 'connected') {
+      resumeAttempts = 0;
+      callTiming.connectedAt = performance.now();
+      if (callTiming.offerSentAt != null) console.debug('connect_ms', Math.round(callTiming.connectedAt - callTiming.offerSentAt));
+      setStatus('Connected — you can talk');
+    }
     if ((state === 'failed' || state === 'disconnected') && !hungUp) scheduleResume(state);
   };
 
@@ -262,6 +272,7 @@ async function openPeer(resuming) {
   if (resuming && sessionId) extra.reason = 'resume:' + sessionId;
   setStatus(resuming ? 'Reconnecting…' : 'Ringing…');
   armRingTimer();
+  callTiming.offerSentAt = performance.now();
   await sendSignal('offer', extra);
 }
 
