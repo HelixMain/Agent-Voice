@@ -17,10 +17,10 @@ def _urls(servers):
     return out
 
 
-def test_ice_servers_default_is_public_stun(monkeypatch):
+def test_ice_servers_default_is_empty_for_fast_host_gather(monkeypatch):
     monkeypatch.setattr(ep, "_local_turn_server", lambda: None)
     monkeypatch.delenv(ep.ICE_SERVERS_ENV, raising=False)
-    assert _urls(ep._ice_servers()) == ["stun:stun.l.google.com:19302"]
+    assert _urls(ep._ice_servers()) == []
 
 
 def test_ice_servers_env_override(monkeypatch):
@@ -42,7 +42,7 @@ def test_ice_servers_prepends_local_turn(monkeypatch):
     monkeypatch.delenv(ep.ICE_SERVERS_ENV, raising=False)
     servers = ep._ice_servers()
     assert servers[0] is turn
-    assert _urls(servers)[1:] == ["stun:stun.l.google.com:19302"]
+    assert _urls(servers)[1:] == []
 
 
 def test_resolve_piper_voice_env_wins(monkeypatch):

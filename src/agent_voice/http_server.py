@@ -130,6 +130,15 @@ try:
     def public_card_route():
         return public_card(_card)
 
+    @_app.get("/turn-creds")
+    def turn_creds_route():
+        from . import turn_creds
+        creds = turn_creds.generate()
+        if not creds:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail="TURN not configured")
+        return creds
+
     @_app.get("/prompt")
     def prompt():
         from .pipeline import build_voice_system_prompt, opening_line

@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NostLink · AI voice agent</title>
 <meta name="description" content="Talk, chat, or email the business agent grounded only in the owner-confirmed public CARD.">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/nostr-tools@2.10.4/+esm">
 <style>
   :root {
     color-scheme: light;
@@ -365,6 +367,10 @@ const relayUrls = (params.get('relay') || 'wss://nos.lol,wss://relay.primal.net,
 const queryName = params.get('name') || 'NostLink';
 const CARD_API = 'https://voice.helixmain.duckdns.org/public-card';
 const CHAT_API = 'https://voice.helixmain.duckdns.org/chat';
+// Prefetch short-lived TURN creds while the visitor reads the page so tapping
+// Call does not pay an extra network round trip before SDP creation.
+const turnCredsPromise = fetch('/turn-creds', { cache: 'no-store' })
+  .then(async r => { if (!r.ok) throw new Error('turn-creds HTTP ' + r.status); return r.json(); });
 
 // Invite token (?invite= or #invite=<base64url JSON>): authorisation for this
 // call. It is sent beside the offer; the agent refuses a verified caller
@@ -845,6 +851,7 @@ function visualLoop() {
   const muted = stream?.getAudioTracks?.()[0]?.enabled === false;
   micLevel = muted ? 0 : readRms(micAnalyser, micBuf);
   remoteLevel = readRms(remoteAnalyser, remoteBuf);
+  if (remoteLevel > 0.015 && callTiming.firstSoundAt == null) callTiming.firstSoundAt = performance.now();
   const shownMic = Math.min(1, Math.sqrt(micLevel * 3.2));
   micBars.forEach((bar, i) => {
     const gate = Math.min(1, Math.max(0, shownMic * 5 - i));
@@ -916,7 +923,7 @@ let sessionId = null;           // handed to us by the agent in the answer
 let resumeAttempts = 0;
 let answered = false;
 let ringTimerLegacy = null;
-const callTiming = window.__lastCallTiming = { startedAt: null, offerSentAt: null, answerAt: null, connectedAt: null, firstAudioAt: null, firstVideoAt: null };
+const callTiming = window.__lastCallTiming = { startedAt: null, offerSentAt: null, answerAt: null, connectedAt: null, firstAudioAt: null, firstVideoAt: null, firstSoundAt: null };
 const MAX_RESUME_ATTEMPTS = 3;
 const RING_TIMEOUT_MS = 20000;
 const mySeckey = generateSecretKey();
@@ -987,9 +994,7 @@ function newCallId() {
 async function buildIceServers() {
   const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
   try {
-    const resp = await fetch('/turn-creds', { cache: 'no-store' });
-    if (!resp.ok) throw new Error('turn-creds HTTP ' + resp.status);
-    const c = await resp.json();
+    const c = await turnCredsPromise;
     const urls = (Array.isArray(c.urls) ? c.urls : [c.urls])
       .filter(u => typeof u === 'string' && u.trim());
     if (urls.length && typeof c.username === 'string'
@@ -1064,7 +1069,8 @@ async function openPeer(resuming) {
   if (hungUp) return;
   callId = newCallId();
   answered = false;
-  pc = new RTCPeerConnection({ iceServers: await buildIceServers() });
+  const iceServers = await buildIceServers();
+  pc = new RTCPeerConnection({ iceServers });
   stream.getTracks().forEach(t => pc.addTrack(t, stream));
   // Ask the agent for its avatar/video track. recvonly never sends our camera:
   // the endpoint only attaches video when the offer carries m=video.
@@ -1075,6 +1081,8 @@ async function openPeer(resuming) {
     transcriptChannel.onopen = () => { transcriptPanel.hidden = false; };
     transcriptChannel.onmessage = e => receiveTranscript(e.data);
   } catch (e) { transcriptChannel = null; }
+  let offerSdpSent = '';
+  const sentCandidates = new Set();
   pc.ontrack = e => {
     if (e.track.kind === 'video') {
       if (callTiming.firstVideoAt == null) callTiming.firstVideoAt = performance.now();
@@ -1090,7 +1098,22 @@ async function openPeer(resuming) {
     }
   };
   pc.onicecandidate = e => {
-    if (e.candidate) sendSignal('ice', { candidate: e.candidate.toJSON() }).catch(()=>{});
+    if (!e.candidate) return;
+    const c = e.candidate.toJSON();
+    // Send only the candidates that can actually help across the network.
+    // mDNS/local IPv6/TCP noise used to fan out dozens of Nostr events per
+    // call, saturating relays and delaying the answer. Candidates already
+    // embedded in the sent offer SDP need no trickle copy either.
+    const typ = e.candidate.type || c.type || '';
+    const addr = e.candidate.address || c.address || '';
+    const usable = typ === 'srflx' || typ === 'relay'
+      || (typ === 'host' && /^\d{1,3}(\.\d{1,3}){3}$/.test(addr) && !addr.startsWith('169.254.'));
+    if (!usable) return;
+    const line = c.candidate || '';
+    if (!line || sentCandidates.has(line)) return;
+    if (offerSdpSent && offerSdpSent.includes(line)) return;
+    sentCandidates.add(line);
+    sendSignal('ice', { candidate: c }).catch(()=>{});
   };
   pc.onconnectionstatechange = () => {
     const state = pc.connectionState;
@@ -1110,8 +1133,14 @@ async function openPeer(resuming) {
   };
 
   const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  const extra = { sdp: offer.sdp };
+  const localReady = pc.setLocalDescription(offer);
+  // Some mobile browsers keep setLocalDescription pending until ICE gathering
+  // finishes (seconds). Send the offer immediately; candidates trickle after.
+  await Promise.race([localReady, new Promise(r => setTimeout(r, 150))]);
+  const answerSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
+  offerSdpSent = answerSdp || '';
+  localReady.catch(() => {});
+  const extra = { sdp: answerSdp };
   if (inviteToken) extra.invite = inviteToken;
   if (resuming && sessionId) extra.reason = 'resume:' + sessionId;
   stateDetail.textContent = resuming ? `Reconnecting (attempt ${resumeAttempts}/${MAX_RESUME_ATTEMPTS})…` : 'Ringing the AI Front Desk…';
@@ -1159,7 +1188,7 @@ async function startCall() {
   initAudioCues();
   btn.disabled = true;
   callTiming.startedAt = performance.now();
-  callTiming.offerSentAt = callTiming.answerAt = callTiming.connectedAt = callTiming.firstAudioAt = callTiming.firstVideoAt = null;
+  callTiming.offerSentAt = callTiming.answerAt = callTiming.connectedAt = callTiming.firstAudioAt = callTiming.firstVideoAt = callTiming.firstSoundAt = null;
   clearTranscript();
   setUiState('calling', 'Requesting microphone permission…');
   try {

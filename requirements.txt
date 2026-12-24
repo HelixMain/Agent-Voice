@@ -22,6 +22,10 @@ numpy>=1.24.0
 moonshine-voice>=0.1.5
 faster-whisper>=1.0.0
 
+# Fast libsecp256k1 path for Nostr signing/ECDH (~300x faster than pure Python;
+# agent_voice/fast_crypto.py falls back to minipae's pure Python when absent).
+coincurve>=20.0.0
+
 # TTS. Piper is the local/offline voice and ships with the bundled model in
 # voices/. Without this package a fresh install answers but CANNOT SPEAK
 # (startup logs "no TTS available"); measured in the §14 clean-install check.

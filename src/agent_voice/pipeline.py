@@ -48,6 +48,7 @@ OUT_BYTES = OUT_SAMPLES * 2
 import re as _re
 
 from .card_memory import LEARNINGS_KEY
+from .executors import VOICE_EXECUTOR
 
 def _clean_offering_name(name: str) -> str:
     """Strip embedded price patterns like '— $4.50' from an offering name.
@@ -309,8 +310,14 @@ class EnergySegmenter:
       * an utterance is only emitted after trailing silence, so it is complete.
     """
 
-    def __init__(self, end_silence=0.6, barge_after=0.15, min_speech=0.3,
+    def __init__(self, end_silence=None, barge_after=0.15, min_speech=0.3,
                  max_seconds=8.0, preroll=0.2, silence_rms=SILENCE_RMS):
+        if end_silence is None:
+            try:
+                end_silence = float(os.environ.get("AGENT_VOICE_END_SILENCE", "0.5"))
+            except ValueError:
+                end_silence = 0.5
+            end_silence = max(0.25, min(1.5, end_silence))
         self.end_silence = end_silence
         self.barge_after = barge_after
         self.min_speech_bytes = int(IN_RATE * 2 * min_speech)
@@ -382,8 +389,12 @@ class EnergySegmenter:
             if enough_speech:
                 done.append(self._take())
             self._reset_run()               # cap hit (or discard a long non-speech buffer)
-        elif self._silence >= self.end_silence and enough_speech:
-            done.append(self._take())
+        elif self._silence >= self.end_silence:
+            if enough_speech:
+                done.append(self._take())
+            # Always clear the idle buffer: otherwise 8 s of silence builds up
+            # and the max-length cap can reset right on top of the first word of
+            # the next question (observed live as "Plans do you offer?").
             self._reset_run()
         return done, barge_in
 
@@ -452,6 +463,10 @@ class QueueAudioTrack(AudioStreamTrack):
             data = bytes(self._buf[:OUT_BYTES])
             del self._buf[:OUT_BYTES]
             self._level = min(1.0, rms16(data) / 8000.0)
+            if self._level > 0.02 and not getattr(self, "_logged_first_loud", False):
+                self._logged_first_loud = True
+                log.info("outbound first loud frame pulled (%.3fs after track start)",
+                         time.time() - (self._start or time.time()))
         else:
             data = b'\x00' * OUT_BYTES  # silence keeps RTP stream alive
             self._level = 0.0
@@ -614,7 +629,8 @@ class Transcriber:
         else:
             from faster_whisper import WhisperModel
             self._model = ("faster-whisper",
-                           WhisperModel(self._name, device="cpu", compute_type="int8"))
+                           WhisperModel(self._name, device="cpu", compute_type="int8",
+                                        cpu_threads=4, num_workers=1))
             log.info("STT backend: faster-whisper %s", self._name)
         _STT_CACHE[key] = self._model
 
@@ -631,7 +647,10 @@ class Transcriber:
         if backend == "moonshine":
             return _moonshine_text(
                 model.transcribe_without_streaming(list(audio), IN_RATE))
-        segments, _ = model.transcribe(audio, language="en")
+        segments, _ = model.transcribe(
+            audio, language="en", beam_size=1, best_of=1, temperature=0.0,
+            without_timestamps=True, condition_on_previous_text=False,
+            vad_filter=False)
         return " ".join(s.text for s in segments).strip()
 
 
@@ -647,6 +666,21 @@ def _llm_timeout() -> float:
         return max(1.0, float(os.environ.get("LLM_TIMEOUT_SECONDS", "8")))
     except (TypeError, ValueError):
         return 8.0
+
+
+_LLM_CLIENTS: dict = {}
+
+
+def _shared_openai_client(api_key: str, base_url: str, timeout: float):
+    """Keep one OpenAI-compatible client per route so TCP/TLS stays warm."""
+    key = (api_key, base_url, timeout)
+    client = _LLM_CLIENTS.get(key)
+    if client is None:
+        from openai import OpenAI
+        client = OpenAI(api_key=api_key, base_url=base_url,
+                        timeout=timeout, max_retries=0)
+        _LLM_CLIENTS[key] = client
+    return client
 
 
 class CardGroundedAgent:
@@ -692,10 +726,7 @@ class CardGroundedAgent:
                 default_model = "gemini-3.8-flash"
             if not api_key or not base_url:
                 raise RuntimeError("LLM_API_KEY and LLM_BASE_URL must be set")
-            from openai import OpenAI
-            self._client = OpenAI(
-                api_key=api_key, base_url=base_url,
-                timeout=timeout, max_retries=0)
+            self._client = _shared_openai_client(api_key, base_url, timeout)
             self._model = os.environ.get("LLM_MODEL", default_model)
             self._routes.append(("primary", self._client, self._model))
             or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -706,8 +737,7 @@ class CardGroundedAgent:
                             .strip() or "openrouter/free")
                 self._routes.append((
                     "openrouter",
-                    OpenAI(api_key=or_key, base_url=or_base,
-                           timeout=timeout, max_retries=0),
+                    _shared_openai_client(or_key, or_base, timeout),
                     or_model))
         elif backend != "echo":
             raise ValueError(f"unknown backend: {backend}")
@@ -761,7 +791,7 @@ class Synthesizer:
                 buf.write(chunk["data"])
         buf.seek(0)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, decode_to_pcm48, buf.read())
+        return await loop.run_in_executor(VOICE_EXECUTOR, decode_to_pcm48, buf.read())
 
 
 class VoicePipeline:
@@ -833,7 +863,7 @@ class VoicePipeline:
             try:
                 t_stt = time.perf_counter()
                 text = await loop.run_in_executor(
-                    None, self.stt.transcribe, pcm16k)
+                    VOICE_EXECUTOR, self.stt.transcribe, pcm16k)
                 stt_ms = (time.perf_counter() - t_stt) * 1000
             except Exception as e:
                 log.warning(f"[{self.bot_name}] STT failed: {e}")
@@ -844,7 +874,7 @@ class VoicePipeline:
             self._emit_transcript("user", text, kind="utterance")
             try:
                 t_llm = time.perf_counter()
-                reply = await loop.run_in_executor(None, self.agent.reply, text)
+                reply = await loop.run_in_executor(VOICE_EXECUTOR, self.agent.reply, text)
                 llm_ms = (time.perf_counter() - t_llm) * 1000
             except Exception as e:
                 log.warning(f"[{self.bot_name}] agent failed: {e}")
@@ -855,29 +885,58 @@ class VoicePipeline:
             self._remember_turn(text, reply)
             self._emit_transcript("assistant", reply, kind="reply")
             try:
-                from .tts import split_sentences
-                chunks = split_sentences(reply) or [reply]
+                from .tts import split_speech
+                chunks = split_speech(reply) or [reply]
             except Exception:
                 chunks = [reply]
             tts_ttfa_ms = None
             t_tts = time.perf_counter()
-            for idx, chunk in enumerate(chunks):
+
+            def _queue_pcm(pcm48: bytes) -> None:
+                nonlocal tts_ttfa_ms
+                if not pcm48:
+                    return
+                # Keep samples 16-bit aligned (S2S speechQueue lesson): an odd
+                # byte corrupts every following sample as static.
+                pcm48 = pcm48[: len(pcm48) & ~1]
+                if not pcm48:
+                    return
+                if tts_ttfa_ms is None:
+                    tts_ttfa_ms = (time.perf_counter() - t_tts) * 1000
+                self.outbound.put_pcm(pcm48)
+
+            # Speak the first chunk as soon as it is synthesized; synthesize the
+            # rest while it is already playing. Local Piper is safe to run across
+            # executor threads, which cuts the queue-all-chunks tail latency.
+            try:
+                _queue_pcm(await self.tts.synth(chunks[0]))
+            except Exception as e:
+                log.warning(f"[{self.bot_name}] TTS failed (chunk 1/{len(chunks)}): {e}")
+                return
+            rest = chunks[1:]
+            parallel = ("piper" in (getattr(self.tts, "name", "") or ""))
+            if rest and parallel:
+                tasks = [asyncio.create_task(self.tts.synth(c)) for c in rest]
                 try:
-                    pcm48 = await self.tts.synth(chunk)
-                except Exception as e:
-                    log.warning(f"[{self.bot_name}] TTS failed (chunk {idx+1}/{len(chunks)}): {e}")
-                    if idx == 0:
-                        return
-                    break
-                if pcm48:
-                    # Keep samples 16-bit aligned (S2S speechQueue lesson):
-                    # an odd byte corrupts every following sample as static.
-                    pcm48 = pcm48[: len(pcm48) & ~1]
-                    if not pcm48:
-                        continue
-                    if tts_ttfa_ms is None:
-                        tts_ttfa_ms = (time.perf_counter() - t_tts) * 1000
-                    self.outbound.put_pcm(pcm48)
+                    for idx, task in enumerate(tasks):
+                        try:
+                            _queue_pcm(await task)
+                        except Exception as e:
+                            log.warning(
+                                f"[{self.bot_name}] TTS failed (chunk {idx+2}/{len(chunks)}): {e}")
+                            break
+                finally:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+            else:
+                for idx, chunk in enumerate(rest):
+                    try:
+                        _queue_pcm(await self.tts.synth(chunk))
+                    except Exception as e:
+                        log.warning(
+                            f"[{self.bot_name}] TTS failed (chunk {idx+2}/{len(chunks)}): {e}")
+                        break
             total_ms = (time.perf_counter() - t_turn) * 1000
             used_tts = (getattr(self.tts, "last_used", None)
                         or getattr(self.tts, "name", type(self.tts).__name__))

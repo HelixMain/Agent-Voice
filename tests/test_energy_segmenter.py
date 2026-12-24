@@ -126,3 +126,15 @@ def test_flush_drops_a_buffer_with_no_real_speech():
     for f in frames(pcm(0.05, SPEECH)):      # well under the speech floor
         seg.feed(f)
     assert seg.flush() == [], "a blip must not be emitted by flush"
+
+
+def test_idle_silence_is_cleared_between_utterances():
+    """Long silence must not accumulate in the buffer and clip the next word."""
+    seg = EnergySegmenter()
+    run(seg, pcm(1.0, SPEECH) + pcm(0.8, QUIET))
+    # Several max-length windows of silence between turns.
+    run(seg, pcm(9.0, QUIET))
+    utts, _ = run(seg, pcm(1.0, SPEECH) + pcm(0.8, QUIET))
+    assert len(utts) == 1
+    secs = len(utts[0]) / 2 / IN_RATE
+    assert 0.9 <= secs <= 1.9, f"idle silence leaked into utterance ({secs:.1f}s)"

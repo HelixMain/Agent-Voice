@@ -15,6 +15,7 @@ from agent_voice.tts import (
     PiperSynthesizer,
     make_synthesizer,
     split_sentences,
+    split_speech,
 )
 from agent_voice.pipeline import (
     CardGroundedAgent,
@@ -160,3 +161,13 @@ def test_agent_returns_spoken_fallback_when_all_llm_routes_fail():
 def test_stt_default_is_auto_so_missing_optional_backend_falls_back():
     assert STT_BACKEND in ("auto", "faster-whisper", "moonshine")
 
+
+
+def test_split_speech_splits_long_reply_at_clauses_without_losing_words():
+    text = ("I do not have that confirmed right now, so I can escalate your "
+            "question to the owner at swibe.techgnosis@gmail.com. Would you "
+            "like me to take your number instead?")
+    parts = split_speech(text)
+    assert len(parts) >= 2, "long reply should stream from a shorter first clause"
+    assert " ".join(parts) == text
+    assert all(part.strip() for part in parts)

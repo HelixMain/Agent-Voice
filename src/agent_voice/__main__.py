@@ -519,6 +519,21 @@ async def _main() -> int:
                      len(_GREETING_PCM[_line]))
     except Exception as e:
         log.warning("TTS/greeting prewarm skipped: %s", e)
+    # Warm the LLM route too: DNS/TLS + provider model cold start otherwise
+    # lands on the caller's first turn. Best-effort, never blocks startup for
+    # long (the provider client has its own timeout).
+    try:
+        if backend != "echo":
+            from .pipeline import CardGroundedAgent
+            _warm_agent = CardGroundedAgent("warmup", backend, card=card or {})
+            _wt = time.perf_counter()
+            await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(
+                    None, _warm_agent.reply, "Hello"),
+                timeout=8.0)
+            log.info("LLM prewarmed in %.0fms", (time.perf_counter() - _wt) * 1000)
+    except Exception as e:
+        log.warning("LLM prewarm skipped: %s", e)
 
     ep = VoiceEndpoint(identity, relays, seckey=identity.seckey,
                        card=card, agent_backend=backend,

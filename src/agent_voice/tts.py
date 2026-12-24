@@ -20,6 +20,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from .executors import VOICE_EXECUTOR
 from .pronunciation import normalize
 
 log = logging.getLogger(__name__)
@@ -36,6 +37,38 @@ def split_sentences(text: str) -> list[str]:
         return []
     parts = [p.strip() for p in _SENT_BOUNDARY.split(cleaned) if p.strip()]
     return parts or [cleaned]
+
+
+_CLAUSE_BOUNDARY = re.compile(r"(?<=[:;,])\s+")
+
+
+def split_speech(text: str, max_len: int = 72) -> list[str]:
+    """Sentences, with long first sentences split at clause punctuation.
+
+    Keeps every word (and punctuation) and lets Piper start on a short clause
+    instead of waiting for an 8-second sentence to synthesize as one block.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    out: list[str] = []
+    for sent in split_sentences(cleaned):
+        if len(sent) <= max_len:
+            out.append(sent)
+            continue
+        clauses = [c.strip() for c in _CLAUSE_BOUNDARY.split(sent) if c.strip()]
+        buf = ""
+        for clause in clauses:
+            if not buf:
+                buf = clause
+            elif len(buf) + 1 + len(clause) <= max_len:
+                buf += " " + clause
+            else:
+                out.append(buf)
+                buf = clause
+        if buf:
+            out.append(buf)
+    return out or [cleaned]
 
 try:
     import av
@@ -109,7 +142,7 @@ class PiperSynthesizer:
 
     async def synth(self, text: str) -> bytes:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._synth_blocking, text)
+        return await loop.run_in_executor(VOICE_EXECUTOR, self._synth_blocking, text)
 
 
 class EdgeSynthesizer:
@@ -146,7 +179,7 @@ class EdgeSynthesizer:
 
     async def synth(self, text: str) -> bytes:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._synth_blocking, text)
+        return await loop.run_in_executor(VOICE_EXECUTOR, self._synth_blocking, text)
 
 
 class CartesiaSynthesizer:
@@ -186,7 +219,7 @@ class CartesiaSynthesizer:
 
     async def synth(self, text: str) -> bytes:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._synth_blocking, text)
+        return await loop.run_in_executor(VOICE_EXECUTOR, self._synth_blocking, text)
 
 
 class GeminiSynthesizer:
@@ -238,7 +271,7 @@ class GeminiSynthesizer:
 
     async def synth(self, text: str) -> bytes:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._synth_blocking, text)
+        return await loop.run_in_executor(VOICE_EXECUTOR, self._synth_blocking, text)
 
 
 class KokoroSynthesizer:
@@ -277,7 +310,7 @@ class KokoroSynthesizer:
 
     async def synth(self, text: str) -> bytes:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._synth_blocking, text)
+        return await loop.run_in_executor(VOICE_EXECUTOR, self._synth_blocking, text)
 
 
 _KOKORO_CACHE: dict = {}

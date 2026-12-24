@@ -10,6 +10,7 @@ with NIP-42 AUTH support for relays that require authentication.
 from __future__ import annotations
 
 import asyncio
+import collections
 import dataclasses
 import hashlib
 import json
@@ -31,6 +32,12 @@ try:
 except ImportError:
     HAS_SIGNALING = False
     log.warning("agent-phone/minipae not installed; signaling disabled")
+
+try:
+    from . import fast_crypto
+    fast_crypto.install()
+except Exception as _e:  # pragma: no cover - optional speedup only
+    log.debug("fast crypto init skipped: %s", _e)
 
 try:
     # P0-1: authenticated-sender parser. `unwrap_gift_wrap_verified` returns
@@ -170,19 +177,29 @@ def _legacy_onelayer_authorized() -> bool:
     return False  # invalid value: fail closed
 
 # ICE servers for outbound peer connections. AGENT_VOICE_ICE_SERVERS
-# (comma-separated URLs) overrides the default; "none" disables the
-# env list. The local TURN-creds lookup (127.0.0.1:8788) is always tried
-# first and its authenticated TURN server prepended when available.
-DEFAULT_ICE_SERVERS = ["stun:stun.l.google.com:19302"]
+# (comma-separated URLs) overrides the default; "none" disables the env list.
+# The endpoint runs on a public host, so host candidates are ready immediately;
+# adding public STUN here made aiortc block setLocalDescription(answer) for the
+# 5 s STUN gather timeout on every call (measured connect delay). The caller
+# still gathers srflx candidates and the local TURN (when configured) is tried
+# first. Set AGENT_VOICE_ICE_SERVERS explicitly to opt back into STUN.
+DEFAULT_ICE_SERVERS = []
 ICE_SERVERS_ENV = "AGENT_VOICE_ICE_SERVERS"
 
 
 def _local_turn_server():
-    """Authenticated TURN server from the host-local creds service, if any."""
+    """Authenticated TURN server from the legacy host-local creds service, if any.
+
+    The endpoint itself is on a public host and only needs immediate host
+    candidates in its answer; callers (behind NAT) get TURN credentials from
+    /turn-creds and may use their own relay candidate to reach this public
+    host. Waiting for an agent-side TURN allocation delayed the answer by
+    ~1.9s, so this only uses the explicit 127.0.0.1:8788 service.
+    """
     from aiortc import RTCIceServer
     import urllib.request as _ur, json as _json
     try:
-        with _ur.urlopen("http://127.0.0.1:8788/turn-creds", timeout=2) as _r:
+        with _ur.urlopen("http://127.0.0.1:8788/turn-creds", timeout=0.5) as _r:
             _d = _json.loads(_r.read())
         return RTCIceServer(urls=_d["urls"], username=_d["username"],
                             credential=_d["credential"])
@@ -235,7 +252,7 @@ async def subscribe_calls(relay: str, our_pubkey_hex: str,
     from websockets.exceptions import ConnectionClosed
 
     filt = {"kinds": [KIND_GIFT_WRAP], "#p": [our_pubkey_hex], "limit": 100}
-    filt["since"] = int(time.time()) - 300
+    filt["since"] = int(time.time()) - 2
     sub_id = "agent-voice-calls"
 
     async with ws_connect(
@@ -301,6 +318,130 @@ async def subscribe_calls(relay: str, our_pubkey_hex: str,
             elif msg[0] == "EVENT" and msg[1] == sub_id:
                 yield msg[2]
             # EOSE / NOTICE: ignore, stay open for live events
+
+
+class _RelayPublisher:
+    """One persistent outbound websocket per relay.
+
+    minipae.publish() opens a fresh TCP+TLS websocket for every event, which
+    cost ~1-2 s for the call answer on Contabo. Keeping the connection open
+    and matching OK replies by event id turns that into a single send.
+    """
+
+    def __init__(self, relay: str, seckey: bytes | None = None):
+        self.relay = relay
+        self.seckey = seckey
+        self._ws = None
+        self._lock = asyncio.Lock()
+        self._pending: dict[str, asyncio.Future] = {}
+        self._reader: asyncio.Task | None = None
+        self._closed = False
+
+    async def _reader_loop(self, ws):
+        try:
+            while True:
+                raw = await ws.recv()
+                msg = json.loads(raw)
+                if msg[0] == "OK":
+                    fut = self._pending.get(msg[1])
+                    if fut is not None and not fut.done():
+                        fut.set_result({
+                            "ok": bool(msg[2]) if len(msg) > 2 else False,
+                            "message": msg[3] if len(msg) > 3 else "",
+                            "id": msg[1],
+                        })
+                elif msg[0] == "AUTH" and self.seckey is not None:
+                    try:
+                        ev = _nip42_event(msg[1], self.relay, self.seckey)
+                        await ws.send(json.dumps(["AUTH", ev]))
+                    except Exception as e:
+                        log.debug("publisher AUTH failed on %s: %s", self.relay, e)
+                elif msg[0] == "NOTICE":
+                    log.debug("publisher NOTICE from %s: %s", self.relay, msg[1:])
+        except Exception as e:
+            if not self._closed:
+                log.debug("publisher reader %s closed: %s", self.relay, e)
+        finally:
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError("relay connection closed"))
+            self._pending.clear()
+            if self._ws is ws:
+                self._ws = None
+
+    async def _ensure(self):
+        ws = self._ws
+        if ws is not None:
+            return ws
+        async with self._lock:
+            if self._ws is not None:
+                return self._ws
+            from websockets.asyncio.client import connect as ws_connect
+            ws = await ws_connect(
+                self.relay, open_timeout=5, max_size=10 * 1024 * 1024,
+                ping_interval=20, ping_timeout=20)
+            self._ws = ws
+            self._reader = asyncio.create_task(self._reader_loop(ws))
+            return ws
+
+    async def close(self):
+        self._closed = True
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        if self._reader is not None:
+            self._reader.cancel()
+
+    async def send(self, event: dict) -> None:
+        """Send EVENT and leave the OK check to a background callback."""
+        loop = asyncio.get_running_loop()
+        ws = await self._ensure()
+        eid = event["id"]
+        fut = loop.create_future()
+        self._pending[eid] = fut
+
+        def _done(f):
+            self._pending.pop(eid, None)
+            if f.cancelled():
+                return
+            err = f.exception()
+            if err is not None:
+                log.warning("publish to %s failed: %s", self.relay, err)
+                return
+            if not f.result().get("ok"):
+                log.warning("relay %s rejected event: %s", self.relay,
+                            f.result().get("message"))
+
+        fut.add_done_callback(_done)
+        try:
+            await ws.send(json.dumps(["EVENT", event]))
+        except Exception:
+            self._pending.pop(eid, None)
+            if not fut.done():
+                fut.cancel()
+            raise
+
+    async def publish(self, event: dict, timeout: float = 2.5) -> dict:
+        loop = asyncio.get_running_loop()
+        for attempt in range(2):
+            ws = await self._ensure()
+            fut = loop.create_future()
+            self._pending[event["id"]] = fut
+            try:
+                await ws.send(json.dumps(["EVENT", event]))
+                result = await asyncio.wait_for(fut, timeout=timeout)
+            finally:
+                self._pending.pop(event["id"], None)
+            msg = str(result.get("message") or "").lower()
+            if (not result.get("ok") and attempt == 0
+                    and "auth-required" in msg):
+                await asyncio.sleep(0.15)
+                continue
+            return result
+        return result
 
 
 class VoiceEndpoint:
@@ -372,7 +513,24 @@ class VoiceEndpoint:
         self.turn_reports: list[tuple[str, str, str]] = []  # (sid, user, reply) audit trail
         self.peer_connections: dict[str, RTCPeerConnection] = {}
         self._publish_tasks: set = set()
+        self._publishers = {r: _RelayPublisher(r, self.seckey) for r in relays}
+        # Verified trickle candidates that arrive just before the offer binds
+        # the call (mobile browsers emit ICE while the offer is still on the
+        # relay). Kept briefly and applied only for the same verified sender.
+        self._pre_offer_ice: dict[str, list[tuple[float, str, object]]] = {}
+        self._seen_event_ids: set[str] = set()
+        self._seen_event_order: collections.deque = collections.deque()
         self._running = False
+
+    def _buffer_pre_offer_ice(self, sig, sender_hex: str) -> None:
+        now = time.time()
+        bucket = self._pre_offer_ice.setdefault(sig.call_id, [])
+        bucket.append((now, sender_hex, sig))
+        bucket[:] = [item for item in bucket if now - item[0] <= 15.0][-64:]
+        if len(self._pre_offer_ice) > 512:
+            for cid in list(self._pre_offer_ice):
+                if all(now - item[0] > 15.0 for item in self._pre_offer_ice[cid]):
+                    self._pre_offer_ice.pop(cid, None)
 
     async def _refuse(self, call_id: str, caller_pubkey: bytes | None,
                       code: str, detail: str = "", notify: bool = True) -> None:
@@ -429,36 +587,32 @@ class VoiceEndpoint:
             return {}
 
     async def _publish(self, event: dict) -> None:
-        """Publish a signed event to all relays, waiting only for the first OK.
+        """Send a signed event over the persistent relay sockets.
 
-        Relays fail independently (timeouts, HTTP 503). Waiting on every relay
-        sequentially used to delay answers by 15-30s while the primary relay
-        had already accepted the event. Keep publishing to all relays in the
-        background, but return as soon as one confirms or the short deadline
-        expires so signaling stays responsive.
+        We only wait until the EVENT frame is written (usually a few ms);
+        relay OK acknowledgements are validated and logged in the background.
+        Waiting for OK used to add ~0.8-2 s to every answer.
         """
         if not self.relays:
             return
-        publish_wait = 3.0
+        send_wait = 0.15
         raw = os.environ.get("AGENT_VOICE_PUBLISH_WAIT_SECONDS", "").strip()
         if raw:
             try:
-                publish_wait = max(0.5, float(raw))
+                send_wait = max(0.1, float(raw))
             except ValueError:
                 pass
 
-        async def one(relay: str) -> bool:
+        async def one(relay: str) -> None:
+            pub = self._publishers.get(relay)
             try:
-                ok = await asyncio.wait_for(
-                    minipae.publish(relay, event), timeout=6.0)
-                if not ok.get("ok"):
-                    log.warning("relay %s rejected event: %s",
-                                relay, ok.get("message"))
-                    return False
-                return True
+                if pub is not None:
+                    await asyncio.wait_for(pub.send(event), timeout=2.0)
+                else:
+                    await asyncio.wait_for(
+                        minipae.publish(relay, event), timeout=6.0)
             except Exception as e:
                 log.warning("publish to %s failed: %s", relay, e)
-                return False
 
         tasks = []
         for relay in self.relays:
@@ -466,18 +620,7 @@ class VoiceEndpoint:
             self._publish_tasks.add(t)
             t.add_done_callback(self._publish_tasks.discard)
             tasks.append(t)
-        deadline = asyncio.get_running_loop().time() + publish_wait
-        pending = set(tasks)
-        while pending:
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                break
-            done, pending = await asyncio.wait(
-                pending, timeout=remaining,
-                return_when=asyncio.FIRST_COMPLETED)
-            if any(t.result() for t in done):
-                return
-        log.warning("publish: no relay confirmed event within %.1fs", publish_wait)
+        await asyncio.wait(tasks, timeout=send_wait)
 
     async def _handle_event(self, event: dict) -> None:
         """Decrypt one gift-wrap and dispatch by signal type.
@@ -492,6 +635,15 @@ class VoiceEndpoint:
         the same verified sender or they are dropped. With no verified
         parser available, fail closed: drop every event.
         """
+        eid = event.get("id") if isinstance(event, dict) else None
+        if eid:
+            if eid in self._seen_event_ids:
+                return
+            self._seen_event_ids.add(eid)
+            self._seen_event_order.append(eid)
+            if len(self._seen_event_order) > 2048:
+                old = self._seen_event_order.popleft()
+                self._seen_event_ids.discard(old)
         if not HAS_VERIFIED_PARSER or unwrap_gift_wrap_verified is None:
             self.refusal_counts[auth.UNVERIFIED_SENDER] = \
                 self.refusal_counts.get(auth.UNVERIFIED_SENDER, 0) + 1
@@ -565,8 +717,13 @@ class VoiceEndpoint:
         else:
             bound = self.callers.get(sig.call_id)
             if bound is None:
+                # Pre-offer ICE is dropped silently to the caller (counted for
+                # audit), but buffered briefly so a mobile browser that starts
+                # trickling before its offer lands still connects immediately.
+                if sig.type is SignalType.ICE:
+                    self._buffer_pre_offer_ice(sig, sender_hex)
                 # Pre-offer ICE is dropped silently (counted, candidate not
-                # applied, no binding created); every other unbound signal
+                # applied yet, no binding created); every other unbound signal
                 # still gets the named refusal. See _refuse(notify=False).
                 await self._refuse(sig.call_id, caller_pubkey,
                                    auth.NO_BINDING,
@@ -711,26 +868,15 @@ class VoiceEndpoint:
 
         @pc.on("icecandidate")
         def on_icecandidate(candidate):
-            """Trickle OUR candidates back to the caller.
+            """No relay trickle for our own candidates.
 
-            Without this the caller only ever sees the candidate set embedded in
-            the answer SDP (usually empty/early host candidates). The endpoint's
-            real candidates — including the TURN relayed ones gathered seconds
-            later — are never signalled, so the caller's ICE never completes and
-            the call rings forever.
+            aiortc gathers before `setLocalDescription(answer)` returns, so every
+            local candidate is already embedded in the answer SDP. Publishing
+            each one again as a separate Nostr event added ~200 ms and relay
+            rate-limit pressure per candidate and delayed the answer for no
+            connectivity gain.
             """
-            if candidate is None:
-                return
-            try:
-                payload = {
-                    "candidate": "candidate:" + candidate.to_sdp(),
-                    "sdpMid": candidate.sdpMid,
-                    "sdpMLineIndex": candidate.sdpMLineIndex,
-                }
-                ev = build_ice(self.identity, caller_pubkey, sig.call_id, payload)
-                asyncio.ensure_future(self._publish(ev))
-            except Exception as e:
-                log.warning(f"publish ice candidate failed for {sig.call_id[:8]}: {e}")
+            return
 
         # GAP-4: attach the voice pipeline to the outbound side
         pipeline = None
@@ -858,8 +1004,26 @@ class VoiceEndpoint:
             # that vanishes trips ICE 'failed' while connectionState lingers).
             await self._on_pc_state(sig.call_id, pc.iceConnectionState)
 
+        _t0 = time.perf_counter()
         await pc.setRemoteDescription(RTCSessionDescription(
             sdp=sig.sdp, type="offer"))
+        _t_srd = time.perf_counter()
+        # Apply any verified trickle candidates that arrived before the offer.
+        buffered = self._pre_offer_ice.pop(sig.call_id, [])
+        if buffered:
+            now = time.time()
+            applied = 0
+            for ts, sender, ice_sig in buffered:
+                if sender != sender_hex or now - ts > 15.0:
+                    continue
+                try:
+                    await self._add_ice(ice_sig)
+                    applied += 1
+                except Exception as e:
+                    log.debug("buffered ICE failed for %s: %s", sig.call_id[:8], e)
+            if applied:
+                log.info("applied %d buffered pre-offer ICE candidate(s) for %s...",
+                         applied, sig.call_id[:8])
         if not _video_attached:
             # We send no video and consume none (no inbound video pipeline),
             # so reject the caller's video m-line (port 0) instead of answering
@@ -870,9 +1034,10 @@ class VoiceEndpoint:
                     log.info("video not active (mode=%s): rejected the "
                              "caller video m-line for %s...", _vmode,
                              sig.call_id[:8])
+        _t_ans = time.perf_counter()
         answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
-
+        _t_sld = time.perf_counter()
         # Greeting is queued by _on_pc_state once media is actually up.
         record.greet = _greet_once
         session.answer(pc.localDescription.sdp)  # advance the call state machine
@@ -884,8 +1049,15 @@ class VoiceEndpoint:
                         "call_id": sig.call_id,
                         "sdp": pc.localDescription.sdp,
                         "reason": f"{SESSION_PREFIX}{record.session_id}"}))
+        _t_ev = time.perf_counter()
         await self._publish(answer_event)
-        log.info(f"answered call {sig.call_id[:8]}... (session {record.session_id})")
+        _t_pub = time.perf_counter()
+        log.info(f"answered call {sig.call_id[:8]}... (session {record.session_id}) "
+                 f"srd_ms={(_t_srd - _t0) * 1000:.0f} "
+                 f"prep_ms={(_t_ans - _t_srd) * 1000:.0f} "
+                 f"answer_ms={(_t_sld - _t_ans) * 1000:.0f} "
+                 f"wrap_ms={(_t_ev - _t_sld) * 1000:.0f} "
+                 f"publish_ms={(_t_pub - _t_ev) * 1000:.0f}")
 
     # --- session lifecycle -------------------------------------------
 
@@ -1131,6 +1303,7 @@ class VoiceEndpoint:
             return
         await self._teardown_pc(call_id)
         self._call_started.pop(call_id, None)
+        self._pre_offer_ice.pop(call_id, None)
         log.info(f"call {call_id[:8]}... closed")
 
     async def _relay_loop(self, relay: str) -> None:
@@ -1154,6 +1327,15 @@ class VoiceEndpoint:
         self._running = True
         log.info(f"VoiceEndpoint live as {self.identity.npub[:16]}...")
         log.info(f"relays: {self.relays}")
+        # Pre-open outbound publisher websockets so the first answer does not
+        # pay TCP/TLS setup.
+        async def _warm_pub(p):
+            try:
+                await p._ensure()
+            except Exception as e:
+                log.debug("publisher prewarm %s failed: %s", p.relay, e)
+        asyncio.ensure_future(asyncio.gather(*[
+            _warm_pub(p) for p in self._publishers.values()]))
         await asyncio.gather(*[
             self._relay_loop(r) for r in self.relays
         ])
