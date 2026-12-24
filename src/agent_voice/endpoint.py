@@ -371,6 +371,7 @@ class VoiceEndpoint:
         self.refusals: list[dict] = []
         self.turn_reports: list[tuple[str, str, str]] = []  # (sid, user, reply) audit trail
         self.peer_connections: dict[str, RTCPeerConnection] = {}
+        self._publish_tasks: set = set()
         self._running = False
 
     async def _refuse(self, call_id: str, caller_pubkey: bytes | None,
@@ -428,14 +429,55 @@ class VoiceEndpoint:
             return {}
 
     async def _publish(self, event: dict) -> None:
-        """Publish a signed event to all relays."""
-        for relay in self.relays:
+        """Publish a signed event to all relays, waiting only for the first OK.
+
+        Relays fail independently (timeouts, HTTP 503). Waiting on every relay
+        sequentially used to delay answers by 15-30s while the primary relay
+        had already accepted the event. Keep publishing to all relays in the
+        background, but return as soon as one confirms or the short deadline
+        expires so signaling stays responsive.
+        """
+        if not self.relays:
+            return
+        publish_wait = 3.0
+        raw = os.environ.get("AGENT_VOICE_PUBLISH_WAIT_SECONDS", "").strip()
+        if raw:
             try:
-                ok = await minipae.publish(relay, event)
+                publish_wait = max(0.5, float(raw))
+            except ValueError:
+                pass
+
+        async def one(relay: str) -> bool:
+            try:
+                ok = await asyncio.wait_for(
+                    minipae.publish(relay, event), timeout=6.0)
                 if not ok.get("ok"):
-                    log.warning(f"relay {relay} rejected event: {ok.get('message')}")
+                    log.warning("relay %s rejected event: %s",
+                                relay, ok.get("message"))
+                    return False
+                return True
             except Exception as e:
-                log.warning(f"publish to {relay} failed: {e}")
+                log.warning("publish to %s failed: %s", relay, e)
+                return False
+
+        tasks = []
+        for relay in self.relays:
+            t = asyncio.create_task(one(relay))
+            self._publish_tasks.add(t)
+            t.add_done_callback(self._publish_tasks.discard)
+            tasks.append(t)
+        deadline = asyncio.get_running_loop().time() + publish_wait
+        pending = set(tasks)
+        while pending:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED)
+            if any(t.result() for t in done):
+                return
+        log.warning("publish: no relay confirmed event within %.1fs", publish_wait)
 
     async def _handle_event(self, event: dict) -> None:
         """Decrypt one gift-wrap and dispatch by signal type.
@@ -624,6 +666,49 @@ class VoiceEndpoint:
         pc = RTCPeerConnection(configuration=ice_cfg)
         self.peer_connections[sig.call_id] = pc
 
+        # Optional live transcript: the caller creates a WebRTC data channel
+        # named "transcript" before its offer. Events stay inside the same
+        # encrypted peer connection as the audio (never on a relay). Callers
+        # without the channel still work unchanged.
+        transcript_dc = None
+        pending_transcript: list[str] = []
+
+        def _send_transcript(event: dict) -> None:
+            payload = json.dumps(event, separators=(",", ":"))
+            dc = transcript_dc
+            if dc is not None and getattr(dc, "readyState", "") == "open":
+                try:
+                    dc.send(payload)
+                except Exception as e:
+                    log.warning("transcript send failed for %s: %s",
+                                sig.call_id[:8], e)
+            elif len(pending_transcript) < 64:
+                pending_transcript.append(payload)
+
+        @pc.on("datachannel")
+        def on_datachannel(channel):
+            nonlocal transcript_dc
+            if getattr(channel, "label", "") != "transcript":
+                return
+            transcript_dc = channel
+
+            def _flush():
+                while (pending_transcript
+                       and getattr(channel, "readyState", "") == "open"):
+                    try:
+                        channel.send(pending_transcript.pop(0))
+                    except Exception as e:
+                        log.warning("transcript flush failed for %s: %s",
+                                    sig.call_id[:8], e)
+                        break
+
+            @channel.on("open")
+            def _on_open():
+                _flush()
+
+            if getattr(channel, "readyState", "") == "open":
+                _flush()
+
         @pc.on("icecandidate")
         def on_icecandidate(candidate):
             """Trickle OUR candidates back to the caller.
@@ -671,6 +756,8 @@ class VoiceEndpoint:
                 # new peer connection. Nothing about the agent is rebuilt.
                 pipeline = record.pipeline
                 pipeline.outbound = outbound
+                if hasattr(pipeline, "set_transcript_callback"):
+                    pipeline.set_transcript_callback(_send_transcript)
                 log.info("voice pipeline reused for resumed session %s",
                          record.session_id)
             else:
@@ -682,7 +769,8 @@ class VoiceEndpoint:
                     # into the session record, and the callback only marks it
                     # active (a resumed call sees the very same list).
                     history=record.turns,
-                    on_turn=lambda u, a: record.touch())
+                    on_turn=lambda u, a: record.touch(),
+                    on_transcript=_send_transcript)
                 record.pipeline = pipeline
             log.info(f"voice pipeline attached for {sig.call_id[:8]}...")
             if self.session_context is not None:

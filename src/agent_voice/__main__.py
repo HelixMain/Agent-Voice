@@ -31,6 +31,7 @@ import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 log = logging.getLogger("agent_voice")
@@ -494,19 +495,30 @@ async def _main() -> int:
                         "once invites are issued.", invite_mod.REQUIRE_ENV)
 
     # Pre-warm STT + TTS so the FIRST call is not the one paying the model load.
-    # Both are process-global caches, so this is a one-time startup cost.
+    # Both are process-global caches, so this is a one-time startup cost. Keep
+    # them independent: a missing optional STT module must never skip TTS or the
+    # cached greeting (that used to leave the first call paying neural TTS).
     try:
-        from .pipeline import (Transcriber, _GREETING_PCM, _ENV_GREETING,
-                               GREETING, opening_line)
-        Transcriber(os.environ.get("AGENT_VOICE_STT_MODEL", "base"))._load()
+        from .pipeline import Transcriber
+        Transcriber(os.environ.get("AGENT_VOICE_STT_MODEL") or None)._load()
+        log.info("STT prewarmed")
+    except Exception as e:
+        log.warning("STT prewarm skipped: %s", e)
+    try:
+        from .pipeline import _GREETING_PCM, _ENV_GREETING, GREETING, opening_line
         from .tts import make_synthesizer
         _synth = make_synthesizer()
         _line = _ENV_GREETING or opening_line(card or {}) or GREETING
         if _line and _line not in _GREETING_PCM:
+            _t0 = time.perf_counter()
             _GREETING_PCM[_line] = await _synth.synth(_line)
-        log.info("prewarmed STT + TTS + greeting")
-    except Exception as e:  # never fail startup over a warm-up
-        log.warning("prewarm skipped: %s", e)
+            _used = getattr(_synth, "last_used", None) or getattr(_synth, "name", type(_synth).__name__)
+            log.info("greeting prewarmed with %s (%.0fms, %dB PCM)",
+                     _used,
+                     (time.perf_counter() - _t0) * 1000,
+                     len(_GREETING_PCM[_line]))
+    except Exception as e:
+        log.warning("TTS/greeting prewarm skipped: %s", e)
 
     ep = VoiceEndpoint(identity, relays, seckey=identity.seckey,
                        card=card, agent_backend=backend,

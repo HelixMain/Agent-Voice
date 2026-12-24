@@ -3,37 +3,351 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Call</title>
+<title>NostLink · AI voice agent</title>
+<meta name="description" content="Talk, chat, or email the business agent grounded only in the owner-confirmed public CARD.">
 <style>
-  body { font-family: system-ui; text-align: center; padding: 2em; max-width: 480px; margin: 0 auto; }
-  #callBtn { font-size: 1.4em; padding: 0.9em 2em; border-radius: 2em; border: none;
-             background: #22c55e; color: white; cursor: pointer; }
-  #callBtn.hangup { background: #ef4444; }
-  #callBtn:disabled { background: #999; cursor: default; }
-  #status { margin: 1em; color: #666; min-height: 1.5em; }
-  #bizName { margin-bottom: 0.2em; }
-  #avatarTile { position: relative; display: inline-block; width: 100%; max-width: 100%;
-                margin-top: 1em; border-radius: 0.5em; overflow: hidden; background: #0f172a;
-                aspect-ratio: 4 / 3; }
+  :root {
+    color-scheme: light;
+    --nl-violet: #6d28d9;
+    --nl-purple: #8b5cf6;
+    --nl-ink: #171122;
+    --nl-muted: #5b5568;
+    --nl-warn: #facc15;
+    --ink: #0f172a;
+    --muted: #64748b;
+    --line: #e6e0f5;
+    --green: #16a34a;
+    --red: #dc2626;
+    --blue: #2563eb;
+    --card: rgba(255,255,255,.94);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; min-height: 100vh;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: var(--nl-ink);
+    background: radial-gradient(circle at 50% 0, #ede9fe 0, #f8f7ff 42%, #ffffff 100%);
+    line-height: 1.5;
+  }
+  a { color: var(--nl-violet); }
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(255,255,255,.88); backdrop-filter: blur(12px);
+    border-bottom: 1px solid #ede9fe;
+  }
+  .topbar-in {
+    max-width: 1020px; margin: 0 auto; padding: .65rem 1rem;
+    display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  }
+  .brandbar, .brandmark {
+    display: flex; align-items: center; gap: .55rem;
+    font-weight: 800; letter-spacing: -.02em; font-size: 1.08rem;
+    text-decoration: none; color: var(--nl-ink);
+  }
+  .logo { width: 2.1rem; height: 2.1rem; flex: 0 0 auto; }
+  .brandtag {
+    font-size: .68rem; font-weight: 800; letter-spacing: .12em;
+    text-transform: uppercase; color: var(--nl-violet);
+    background: #ede9fe; padding: .32rem .58rem; border-radius: 999px;
+  }
+  .topnav { display: flex; gap: .95rem; align-items: center; flex-wrap: wrap; }
+  .topnav a { text-decoration: none; color: var(--nl-muted); font-size: .86rem; font-weight: 600; }
+  .topnav a:hover { color: var(--nl-violet); }
+  @media (max-width: 620px) { .topnav { display: none; } }
+  .wrap { width: 100%; max-width: 1020px; margin: 0 auto; padding: 0 1rem; }
+  .hero { padding: 2.4rem 0 1.4rem; text-align: center; }
+  .eyebrow {
+    font-size: .72rem; font-weight: 800; letter-spacing: .14em;
+    text-transform: uppercase; color: var(--nl-violet); margin-bottom: .45rem;
+  }
+  h1 { margin: 0 0 .4rem; font-size: clamp(2rem, 6vw, 3.1rem); line-height: 1.08; letter-spacing: -.04em; }
+  .lede { margin: .4rem auto .6rem; max-width: 62ch; color: #3f3560; font-size: 1.06rem; }
+  .copy { margin: .45rem auto .6rem; max-width: 60ch; color: var(--nl-muted); font-size: .92rem; }
+  .aiPill {
+    display: inline-flex; align-items: center; gap: .4rem;
+    margin: .55rem 0 1rem; padding: .3rem .7rem; border-radius: 999px;
+    background: #fef9c3; border: 1px solid #fde047; color: #422006;
+    font-size: .76rem; font-weight: 800;
+  }
+  .aiDot { width: .45rem; height: .45rem; border-radius: 50%; background: #ca8a04; }
+  .cta-row { display: flex; gap: .65rem; justify-content: center; flex-wrap: wrap; margin-top: .5rem; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+    font: inherit; font-weight: 800; font-size: .95rem;
+    padding: .78rem 1.35rem; border-radius: 999px; cursor: pointer;
+    border: 1px solid transparent; text-decoration: none; transition: transform .12s ease, box-shadow .12s ease;
+  }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--nl-violet), #a855f7);
+    color: #fff; box-shadow: 0 10px 24px rgba(109,40,217,.25);
+  }
+  .btn-ghost { background: #fff; color: var(--nl-violet); border-color: #ddd6fe; }
+  .btn:disabled { background: #eef2f7; color: #8a93a3; border-color: #e2e8f0; cursor: not-allowed; box-shadow: none; }
+  .grid { display: grid; gap: 1rem; }
+  @media (min-width: 760px) { .grid.two { grid-template-columns: 1.05fr .95fr; } }
+  .panel {
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: 1.25rem; padding: 1.25rem;
+    box-shadow: 0 16px 44px rgba(76,29,149,.08);
+    margin: 1rem 0;
+  }
+  .panel h2 { margin: 0 0 .3rem; font-size: 1.15rem; letter-spacing: -.02em; }
+  .sec-sub { margin: 0 0 .85rem; color: var(--nl-muted); font-size: .86rem; }
+  .liveCall { position: relative; }
+  .call-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; margin-bottom: .4rem; }
+  .call-head h2 { margin: 0; }
+  .status-badge {
+    display: inline-flex; align-items: center; gap: .35rem;
+    padding: .25rem .6rem; border-radius: 999px;
+    background: #ede9fe; color: var(--nl-violet); font-size: .72rem; font-weight: 800;
+  }
+  #status {
+    margin: .5rem 0 .15rem; font-weight: 800; min-height: 1.5em;
+    font-size: 1.05rem; text-align: center;
+  }
+  #status[data-state="speaking"] { color: var(--green); }
+  #status[data-state="listening"] { color: var(--blue); }
+  #status[data-state="thinking"] { color: #7c3aed; }
+  #status[data-state="error"] { color: var(--red); }
+  #status[data-state="reconnecting"], #status[data-state="calling"] { color: #b45309; }
+  #stateDetail { color: var(--nl-muted); font-size: .86rem; min-height: 1.35em; margin: 0 0 .65rem; text-align: center; }
+  .controls { display: flex; gap: .65rem; justify-content: center; align-items: center; flex-wrap: wrap; }
+  #callBtn { font-size: 1.08rem; font-weight: 800; padding: .85rem 1.7rem; border-radius: 999px; border: 0; background: linear-gradient(135deg,var(--green),#22c55e); color: #fff; cursor: pointer; box-shadow: 0 10px 22px rgba(22,163,74,.22); }
+  #callBtn.hangup { background: linear-gradient(135deg, #dc2626, #ef4444); box-shadow: 0 10px 22px rgba(220,38,38,.22); }
+  #callBtn:disabled { background: #cbd5e1; box-shadow: none; cursor: default; }
+  #muteBtn { font-size: .92rem; padding: .72rem 1.1rem; border-radius: 999px; border: 1px solid #cbd5e1; background: #fff; color: var(--nl-ink); cursor: pointer; font-weight: 700; }
+  #muteBtn[hidden] { display: none; }
+  #muteBtn.muted { background: #fef2f2; border-color: #fecaca; color: var(--red); }
+  #micMeter { display: flex; align-items: center; justify-content: center; gap: .45em; margin-top: .8em; min-height: 1.8em; color: var(--nl-muted); font-size: .82em; }
+  #micMeter[hidden] { display: none; }
+  .meterBars { display: inline-flex; align-items: flex-end; gap: 3px; height: 18px; }
+  .meterBars i { display: block; width: 4px; height: 100%; border-radius: 2px; background: #cbd5e1; transform-origin: bottom; transform: scaleY(0.2); }
+  #micMeter.active .meterBars i { background: var(--blue); }
+  #micMeter.muted .meterBars i { background: #e2e8f0; transform: scaleY(.15) !important; }
+  #callStats { margin-top: .65rem; text-align: center; color: #6b7280; font-size: .74rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 1.1em; }
+  #avatarTile {
+    position: fixed; right: 1rem; bottom: 1rem; z-index: 40;
+    width: min(300px, calc(100vw - 2rem));
+    border-radius: 1rem; overflow: hidden; border: 1px solid #ddd6fe;
+    background: radial-gradient(circle at 50% 45%, #1e293b, #0f172a 70%);
+    box-shadow: 0 18px 50px rgba(15,23,42,.35); aspect-ratio: 4 / 3;
+  }
   #avatarTile[hidden] { display: none; }
-  #remoteVideo { display: block; width: 100%; height: 100%; object-fit: cover; }
-  .aiBadge { position: absolute; top: 0.6em; left: 0.6em; background: #facc15; color: #0f172a;
-             font-weight: 800; font-size: 0.9em; padding: 0.2em 0.55em; border-radius: 0.35em;
-             letter-spacing: 0.05em; }
-  .avatarCaption { position: absolute; right: 0.5em; bottom: 0.5em; background: rgba(15,23,42,.78);
-                   color: #e2e8f0; font-size: 0.7em; padding: 0.2em 0.5em; border-radius: 0.3em; }
+  #avatarTile.speaking { box-shadow: 0 0 0 3px rgba(34,197,94,.35), 0 18px 50px rgba(15,23,42,.35); }
+  #remoteVideo { position: absolute; inset: 0; display: none; width: 100%; height: 100%; object-fit: cover; }
+  #avatarTile.has-video #remoteVideo { display: block; }
+  #avatarTile.has-video #orbWrap { display: none; }
+  #orbWrap { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+  #orb { width: 108px; height: 108px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #7dd3fc, #2563eb 55%, #1e3a8a); box-shadow: 0 0 28px rgba(56,189,248,.35); display: flex; align-items: center; justify-content: center; gap: 5px; transform: scale(var(--orbScale, 1)); transition: transform 80ms linear, box-shadow 120ms linear; }
+  #orb i { display: block; width: 5px; height: 34px; border-radius: 3px; background: rgba(255,255,255,.9); transform-origin: center; transform: scaleY(var(--bar, .25)); }
+  .aiBadge { position: absolute; top: .55em; left: .55em; background: #facc15; color: #0f172a; font-weight: 800; font-size: .78em; padding: .2em .55em; border-radius: .35em; letter-spacing: .05em; z-index: 2; }
+  .avatarCaption { position: absolute; right: .5em; bottom: .5em; background: rgba(15,23,42,.78); color: #e2e8f0; font-size: .68em; padding: .22em .5em; border-radius: .3em; z-index: 2; }
+  #avatarMin { position: absolute; top: .4em; right: .4em; z-index: 3; border: 0; border-radius: 999px; width: 1.7em; height: 1.7em; background: rgba(15,23,42,.72); color: #fff; cursor: pointer; font-weight: 800; }
+  #avatarToggle { position: fixed; right: 1rem; bottom: 1rem; z-index: 39; border: 1px solid #ddd6fe; background: #fff; color: var(--nl-violet); font-weight: 800; border-radius: 999px; padding: .6rem .9rem; cursor: pointer; box-shadow: 0 8px 20px rgba(76,29,149,.18); display: none; }
+  #avatarToggle[hidden] { display: none; }
+  #transcriptPanel { margin-top: .9rem; border-top: 1px solid #ebe6f7; padding-top: .8rem; text-align: left; }
+  #transcriptPanel[hidden] { display: none; }
+  #transcriptPanel h2 { margin: 0 0 .45rem; font-size: .72rem; letter-spacing: .12em; text-transform: uppercase; color: var(--nl-violet); }
+  #transcriptLines { display: flex; flex-direction: column; gap: .4rem; max-height: 220px; overflow-y: auto; font-size: .88rem; line-height: 1.4; }
+  .tline { padding: .45rem .6rem; border-radius: .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .tline.assistant { background: #f5f3ff; border: 1px solid #ede9fe; color: #2e1065; }
+  .tline.user { background: #f8fafc; border: 1px solid #e2e8f0; color: #334155; }
+  .trole { display: inline-block; font-size: .64rem; font-weight: 900; letter-spacing: .08em; text-transform: uppercase; margin-right: .35rem; padding: .08rem .32rem; border-radius: .3rem; vertical-align: .08em; }
+  .assistant .trole { background: #ddd6fe; color: #5b21b6; }
+  .user .trole { background: #e2e8f0; color: #475569; }
+  .info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: .65rem; }
+  .info-item { background: #faf9ff; border: 1px solid #ede9fe; border-radius: .8rem; padding: .65rem .75rem; }
+  .info-item dt { font-size: .68rem; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--nl-violet); margin-bottom: .15rem; }
+  .info-item dd { margin: 0; font-size: .9rem; overflow-wrap: anywhere; }
+  .muted { color: var(--nl-muted); }
+  .offer-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: .75rem; }
+  .offer { background: #fff; border: 1px solid #e6e0f5; border-radius: 1rem; padding: 1rem; }
+  .offer h3 { margin: 0 0 .2rem; font-size: 1.02rem; }
+  .offer-price { margin: 0 0 .35rem; font-size: 1.2rem; font-weight: 800; color: var(--nl-violet); }
+  .offer p { margin: 0; color: var(--nl-muted); font-size: .86rem; }
+  .door-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .7rem; }
+  .door { background: #faf9ff; border: 1px solid #ede9fe; border-radius: 1rem; padding: .85rem; display: flex; flex-direction: column; gap: .45rem; }
+  .door h3 { margin: 0; font-size: .95rem; }
+  .door p { margin: 0; color: var(--nl-muted); font-size: .78rem; flex: 1; }
+  .door .btn { width: 100%; padding: .6rem .8rem; font-size: .82rem; }
+  .door .door-status { font-size: .7rem; color: #7c7390; }
+  #chatPanel[hidden] { display: none; }
+  #chatMessages { display: flex; flex-direction: column; gap: .5rem; max-height: 300px; overflow-y: auto; margin: .6rem 0; }
+  .chat-line { padding: .55rem .7rem; border-radius: .75rem; max-width: 88%; font-size: .9rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .chat-line.user { align-self: flex-end; background: #ede9fe; color: #2e1065; }
+  .chat-line.assistant { align-self: flex-start; background: #f8fafc; border: 1px solid #e2e8f0; }
+  .chat-form { display: flex; gap: .5rem; }
+  #chatInput { flex: 1; min-width: 0; padding: .72rem .8rem; border-radius: .7rem; border: 1px solid #ddd6fe; font: inherit; }
+  #chatSend { padding: .7rem 1rem; border-radius: .7rem; border: 0; background: var(--nl-violet); color: #fff; font-weight: 800; cursor: pointer; }
+  footer { text-align: center; color: #7c7390; font-size: .76rem; padding: 1.4rem 1rem 6rem; }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
-<h1 id="bizName">AI Front Desk</h1>
-<div id="status">Tap to call</div>
-<button id="callBtn">📞 Call</button>
-<audio id="remoteAudio" autoplay playsinline></audio>
-<div id="avatarTile" hidden>
+<header class="topbar">
+  <div class="topbar-in">
+    <a class="brandbar" href="#top" aria-label="NostLink home">
+      <svg class="logo" viewBox="0 0 64 64" role="img" aria-label="NostLink logo">
+        <defs>
+          <linearGradient id="nlGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#6d28d9"/>
+            <stop offset="1" stop-color="#c084fc"/>
+          </linearGradient>
+        </defs>
+        <rect x="2" y="2" width="60" height="60" rx="18" fill="url(#nlGrad)"/>
+        <path d="M25 27.5a5.5 5.5 0 0 1 5.5-5.5H35" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+        <path d="M39 36.5A5.5 5.5 0 0 1 33.5 42H29" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="25" cy="27.5" r="4.5" fill="#fff"/>
+        <circle cx="39" cy="36.5" r="4.5" fill="#fff"/>
+        <path d="M27 36.5h10" stroke="#fff" stroke-width="3" stroke-linecap="round" opacity=".55"/>
+      </svg>
+      <span id="brandName">NostLink</span>
+    </a>
+    <span class="brandtag">Voice</span>
+    <nav class="topnav" aria-label="Main">
+      <a href="#about">Company</a>
+      <a href="#plans">Plans</a>
+      <a href="#doors">Doors</a>
+      <a href="#liveCall">Live call</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero wrap">
+    <div class="eyebrow">AI voice agent · live call</div>
+    <h1 id="bizName">NostLink</h1>
+    <p class="lede" id="bizTagline">Loading the owner-confirmed public CARD…</p>
+    <p class="copy" id="bizPitch" hidden></p>
+    <div class="aiPill"><span class="aiDot" aria-hidden="true"></span>AI voice agent · answers only from the business's CARD</div>
+    <div class="cta-row">
+      <button class="btn btn-primary" id="heroCallBtn" type="button">📞 Talk to the agent</button>
+      <button class="btn btn-ghost" id="heroChatBtn" type="button">💬 Chat</button>
+      <a class="btn btn-ghost" href="#plans">See plans on CARD</a>
+    </div>
+  </section>
+
+  <div class="wrap grid two">
+    <section class="panel liveCall" id="liveCall" aria-label="Live voice call">
+      <div class="call-head">
+        <h2>Live call</h2>
+        <span class="status-badge">🔒 peer-to-peer audio</span>
+      </div>
+      <p class="sec-sub">Speak naturally. The agent answers only from this business's public CARD — no invented prices or facts.</p>
+      <div id="status" data-state="idle">Tap to call</div>
+      <div id="stateDetail">Microphone is off</div>
+      <div class="controls">
+        <button id="callBtn" type="button">📞 Call</button>
+        <button id="muteBtn" type="button" hidden>Mute</button>
+      </div>
+      <div id="micMeter" hidden>
+        <span class="meterBars" id="micBars"><i></i><i></i><i></i><i></i><i></i></span>
+        <span id="micLabel">Mic listening</span>
+      </div>
+      <div id="callStats" aria-live="polite"></div>
+      <audio id="remoteAudio" autoplay playsinline></audio>
+      <section id="transcriptPanel" hidden aria-live="polite" aria-label="Live call transcript">
+        <h2>Live transcript</h2>
+        <div id="transcriptLines"></div>
+      </section>
+    </section>
+
+    <section class="panel" id="about">
+      <h2>Company information</h2>
+      <p class="sec-sub">Only fields confirmed on the public CARD are shown; null or missing fields stay unconfirmed.</p>
+      <dl class="info-grid" id="cardInfo">
+        <div class="info-item"><dt>Status</dt><dd>Loading public CARD…</dd></div>
+      </dl>
+    </section>
+  </div>
+
+  <div class="wrap">
+    <section class="panel" id="plans">
+      <h2>Services &amp; offers</h2>
+      <p class="sec-sub">Published from the owner-confirmed CARD only. Anything not listed is escalated to the owner.</p>
+      <div class="offer-grid" id="offers">
+        <p class="muted">Loading offers from the public CARD…</p>
+      </div>
+    </section>
+
+    <section class="panel" id="facts">
+      <h2>Confirmed facts &amp; policies</h2>
+      <p class="sec-sub">Grounding rules and facts the agent is allowed to use.</p>
+      <div class="info-grid" id="factGrid">
+        <p class="muted">Loading confirmed facts…</p>
+      </div>
+    </section>
+
+    <section class="panel" id="doors">
+      <h2>Agent doors</h2>
+      <p class="sec-sub">Only doors backed by a real, reachable channel are enabled; unavailable doors are labelled honestly.</p>
+      <div class="door-grid">
+        <article class="door">
+          <h3>Talk</h3>
+          <p>Voice conversation in this browser, grounded in the public CARD.</p>
+          <button class="btn btn-primary door-btn" id="doorTalk" type="button">Start voice call</button>
+          <span class="door-status">WebRTC voice · live</span>
+        </article>
+        <article class="door">
+          <h3>Chat</h3>
+          <p>Text chat answered by the same CARD-grounded agent.</p>
+          <button class="btn btn-primary door-btn" id="doorChat" type="button">Open chat</button>
+          <span class="door-status">Text chat · live</span>
+        </article>
+        <article class="door">
+          <h3>Call</h3>
+          <p>Phone dial-in from the number published on the CARD.</p>
+          <button class="btn btn-ghost door-btn" id="doorCall" type="button" disabled>Phone number not on CARD</button>
+          <span class="door-status" id="doorCallStatus">No phone number confirmed</span>
+        </article>
+        <article class="door">
+          <h3>Text</h3>
+          <p>SMS door using the messaging number published on the CARD.</p>
+          <button class="btn btn-ghost door-btn" id="doorText" type="button" disabled>SMS number not on CARD</button>
+          <span class="door-status" id="doorTextStatus">No SMS number confirmed</span>
+        </article>
+        <article class="door">
+          <h3>Email</h3>
+          <p>Email the owner at the address published on the CARD.</p>
+          <button class="btn btn-primary door-btn" id="doorEmail" type="button" disabled>Email address not on CARD</button>
+          <span class="door-status" id="doorEmailStatus">Loading…</span>
+        </article>
+        <article class="door">
+          <h3>Use my agent</h3>
+          <p>Programmatic agent-to-agent access when the CARD publishes an endpoint.</p>
+          <button class="btn btn-ghost door-btn" id="doorUseAgent" type="button" disabled>No agent endpoint on CARD</button>
+          <span class="door-status" id="doorUseAgentStatus">Not published on this CARD</span>
+        </article>
+      </div>
+    </section>
+
+    <section class="panel" id="chatPanel" hidden aria-label="Chat with the agent">
+      <h2>Chat with the agent</h2>
+      <p class="sec-sub">Chat replies come from the same public CARD-grounded agent. Unconfirmed questions are escalated.</p>
+      <div id="chatMessages" aria-live="polite"></div>
+      <form class="chat-form" id="chatForm">
+        <input id="chatInput" type="text" autocomplete="off" placeholder="Ask about plans, services, or contact…" aria-label="Chat message">
+        <button id="chatSend" type="submit">Send</button>
+      </form>
+      <p class="sec-sub" id="chatNote" style="margin-top:.55rem">Answers only from the public CARD.</p>
+    </section>
+  </div>
+</main>
+
+<div id="avatarTile" hidden role="region" aria-label="AI avatar pop-up">
   <video id="remoteVideo" autoplay playsinline muted></video>
+  <div id="orbWrap"><div id="orb" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div></div>
   <span class="aiBadge" aria-label="AI avatar">AI</span>
-  <span class="avatarCaption">AI avatar</span>
+  <span class="avatarCaption" id="avatarCaption">AI avatar</span>
+  <button id="avatarMin" type="button" aria-label="Minimize avatar">−</button>
 </div>
+<button id="avatarToggle" type="button" hidden>AI avatar</button>
+
+<footer>
+  <span id="footBrand">Powered by NostLink</span> · voice runs peer-to-peer · <span id="footCard">public CARD</span>
+</footer>
 
 <script type="importmap">
 { "imports": { "nostr-tools": "https://cdn.jsdelivr.net/npm/nostr-tools@2.10.4/+esm" } }
@@ -48,8 +362,9 @@ const agentNpub = params.get('npub');
 // Default cascade must match the endpoint DEFAULT_RELAY in src/agent_voice/__main__.py.
 const relayUrls = (params.get('relay') || 'wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io').split(',')
   .map(r => r.trim()).filter(Boolean);
-const bizName = params.get('name') || 'AI Front Desk';
-document.getElementById('bizName').textContent = bizName;
+const queryName = params.get('name') || 'NostLink';
+const CARD_API = 'https://voice.helixmain.duckdns.org/public-card';
+const CHAT_API = 'https://voice.helixmain.duckdns.org/chat';
 
 // Invite token (?invite= or #invite=<base64url JSON>): authorisation for this
 // call. It is sent beside the offer; the agent refuses a verified caller
@@ -74,13 +389,289 @@ if (inviteParam) {
 }
 
 const status = document.getElementById('status');
+const stateDetail = document.getElementById('stateDetail');
 const btn = document.getElementById('callBtn');
+const heroCallBtn = document.getElementById('heroCallBtn');
+const heroChatBtn = document.getElementById('heroChatBtn');
+const muteBtn = document.getElementById('muteBtn');
+const micMeter = document.getElementById('micMeter');
+const micBars = [...document.querySelectorAll('#micBars i')];
+const micLabel = document.getElementById('micLabel');
 const remoteAudio = document.getElementById('remoteAudio');
 const remoteVideo = document.getElementById('remoteVideo');
 const avatarTile = document.getElementById('avatarTile');
-const setStatus = t => { status.textContent = t; };
+const avatarCaption = document.getElementById('avatarCaption');
+const avatarMin = document.getElementById('avatarMin');
+const avatarToggle = document.getElementById('avatarToggle');
+const orb = document.getElementById('orb');
+const orbBars = [...document.querySelectorAll('#orb i')];
+const transcriptPanel = document.getElementById('transcriptPanel');
+const transcriptLines = document.getElementById('transcriptLines');
+const callStats = document.getElementById('callStats');
+const bizNameEl = document.getElementById('bizName');
+const brandNameEl = document.getElementById('brandName');
+const bizTagline = document.getElementById('bizTagline');
+const bizPitch = document.getElementById('bizPitch');
+const footBrand = document.getElementById('footBrand');
+const footCard = document.getElementById('footCard');
+function setStatus(t) { status.textContent = t; }
+document.title = queryName + ' · AI voice agent';
+bizNameEl.textContent = queryName;
+brandNameEl.textContent = queryName;
+footBrand.textContent = 'Powered by ' + queryName;
 
-if (!agentNpub) { setStatus('Missing ?npub= in URL'); btn.disabled = true; throw new Error('no npub'); }
+// ---- Public CARD rendering (never invent fields) --------------------------
+let publicCard = null;
+function textOrNull(v) {
+  if (v == null) return null;
+  const s = String(v).trim();
+  return s ? s : null;
+}
+function renderCard(card) {
+  publicCard = card || {};
+  const ident = (card && typeof card.identity === 'object' && card.identity) || {};
+  const name = textOrNull(ident.name) || queryName;
+  bizNameEl.textContent = name;
+  brandNameEl.textContent = name;
+  footBrand.textContent = 'Powered by ' + name;
+  document.title = name + ' · AI voice agent';
+  const tag = textOrNull(ident.tagline) || textOrNull(ident.elevator_pitch) || textOrNull(ident.elevatorPitch);
+  bizTagline.textContent = tag || 'Owner-confirmed business card loaded.';
+  const pitch = textOrNull(ident.elevator_pitch) || textOrNull(ident.elevatorPitch);
+  if (pitch && pitch !== tag) { bizPitch.textContent = pitch; bizPitch.hidden = false; }
+  else { bizPitch.hidden = true; }
+  if (card && card.id) footCard.textContent = 'public CARD ' + card.id + (card.version ? ' v' + card.version : '');
+
+  // Company information table: keys present on card; null shown as unconfirmed.
+  const infoDefs = [
+    ['Name', ident.name], ['Tagline', ident.tagline], ['About', ident.elevator_pitch ?? ident.elevatorPitch],
+    ['Email', ident.email], ['Website', ident.website], ['Phone', ident.phone],
+    ['SMS', ident.sms], ['Address', ident.address], ['Hours', ident.hours],
+    ['Description', ident.description],
+  ];
+  const info = document.getElementById('cardInfo');
+  info.replaceChildren();
+  for (const [label, val] of infoDefs) {
+    const has = val !== undefined;
+    if (!has && label !== 'Name' && label !== 'Tagline') continue;
+    const item = document.createElement('div');
+    item.className = 'info-item';
+    const dt = document.createElement('dt'); dt.textContent = label;
+    const dd = document.createElement('dd');
+    const s = textOrNull(val);
+    if (s && label === 'Email') {
+      const a = document.createElement('a'); a.href = 'mailto:' + s; a.textContent = s; dd.append(a);
+    } else if (s && label === 'Website') {
+      const a = document.createElement('a'); a.href = s; a.rel = 'noopener'; a.textContent = s; dd.append(a);
+    } else {
+      dd.textContent = s || 'Not confirmed on CARD';
+      if (!s) dd.className = 'muted';
+    }
+    item.append(dt, dd); info.append(item);
+  }
+
+  // Offers/services only from card.offerings.
+  const offersEl = document.getElementById('offers');
+  offersEl.replaceChildren();
+  const offers = Array.isArray(card && card.offerings) ? card.offerings : [];
+  if (!offers.length) {
+    const p = document.createElement('p'); p.className = 'muted';
+    p.textContent = 'No offers confirmed on this CARD.';
+    offersEl.append(p);
+  } else {
+    for (const o of offers) {
+      if (!o || typeof o !== 'object') continue;
+      const art = document.createElement('article'); art.className = 'offer';
+      const h3 = document.createElement('h3'); h3.textContent = textOrNull(o.name) || 'Unnamed offer';
+      const price = document.createElement('p'); price.className = 'offer-price';
+      const hint = textOrNull(o.price_hint) || textOrNull(o.priceHint);
+      if (hint) price.textContent = hint;
+      else if (o.price != null && o.price !== '') price.textContent = (o.currency ? o.currency + ' ' : '$') + o.price;
+      else price.textContent = 'Price not confirmed on CARD';
+      art.append(h3, price);
+      const desc = textOrNull(o.description);
+      if (desc) { const p = document.createElement('p'); p.textContent = desc; art.append(p); }
+      const feats = Array.isArray(o.features) ? o.features.filter(x => textOrNull(x)) : [];
+      if (feats.length) {
+        const ul = document.createElement('ul'); ul.style.margin = '.4rem 0 0'; ul.style.paddingLeft = '1.1rem';
+        feats.forEach(f => { const li = document.createElement('li'); li.textContent = String(f); ul.append(li); });
+        art.append(ul);
+      }
+      offersEl.append(art);
+    }
+  }
+
+  // Confirmed facts + policies.
+  const factGrid = document.getElementById('factGrid');
+  factGrid.replaceChildren();
+  const knowledge = Array.isArray(card && card.knowledge) ? card.knowledge : [];
+  const policies = Array.isArray(card && card.policies) ? card.policies : [];
+  const facts = [];
+  for (const k of knowledge) {
+    if (typeof k === 'string') { if (textOrNull(k)) facts.push(['Fact', k]); }
+    else if (k && typeof k === 'object') {
+      const t = textOrNull(k.text) || textOrNull(k.statement) || textOrNull(k.content);
+      if (t) facts.push([textOrNull(k.topic) || 'Fact', t]);
+    }
+  }
+  for (const p of policies) {
+    if (p && typeof p === 'object' && textOrNull(p.rule)) facts.push([textOrNull(p.topic) || 'Policy', p.rule]);
+  }
+  const handoff = card && typeof card.handoff === 'object' ? card.handoff : null;
+  if (handoff && textOrNull(handoff.channel)) facts.push(['Handoff', handoff.channel]);
+  if (!facts.length) {
+    const p = document.createElement('p'); p.className = 'muted';
+    p.textContent = 'No additional facts or policies confirmed on this CARD.';
+    factGrid.append(p);
+  } else {
+    for (const [topic, text] of facts) {
+      const item = document.createElement('div'); item.className = 'info-item';
+      const dt = document.createElement('dt'); dt.textContent = topic;
+      const dd = document.createElement('dd'); dd.textContent = String(text);
+      item.append(dt, dd); factGrid.append(item);
+    }
+  }
+
+  // Doors: wire only what the CARD/backends actually support.
+  const email = textOrNull(ident.email);
+  const emailBtn = document.getElementById('doorEmail');
+  if (email) {
+    emailBtn.disabled = false; emailBtn.textContent = 'Email ' + email;
+    emailBtn.onclick = () => { window.location.href = 'mailto:' + email; };
+    document.getElementById('doorEmailStatus').textContent = 'mailto · live';
+  } else {
+    emailBtn.disabled = true; emailBtn.textContent = 'Email address not on CARD';
+    document.getElementById('doorEmailStatus').textContent = 'No email confirmed';
+  }
+  const phone = textOrNull(ident.phone);
+  const callBtnDoor = document.getElementById('doorCall');
+  if (phone) {
+    callBtnDoor.disabled = false; callBtnDoor.textContent = 'Call ' + phone;
+    callBtnDoor.onclick = () => { window.location.href = 'tel:' + phone.replace(/[^+0-9]/g, ''); };
+    document.getElementById('doorCallStatus').textContent = 'tel · from CARD';
+  } else {
+    callBtnDoor.disabled = true; callBtnDoor.textContent = 'Phone number not on CARD';
+    document.getElementById('doorCallStatus').textContent = 'No phone number confirmed';
+  }
+  const sms = textOrNull(ident.sms) || phone;
+  const textBtnDoor = document.getElementById('doorText');
+  if (sms) {
+    textBtnDoor.disabled = false; textBtnDoor.textContent = 'Text ' + sms;
+    textBtnDoor.onclick = () => { window.location.href = 'sms:' + sms.replace(/[^+0-9]/g, ''); };
+    document.getElementById('doorTextStatus').textContent = 'sms · from CARD';
+  } else {
+    textBtnDoor.disabled = true; textBtnDoor.textContent = 'SMS number not on CARD';
+    document.getElementById('doorTextStatus').textContent = 'No SMS number confirmed';
+  }
+  const agentUrl = textOrNull(ident.agent_url) || textOrNull(card.agent_url) ||
+    (card.endpoints && textOrNull(card.endpoints.agent)) || null;
+  const useBtn = document.getElementById('doorUseAgent');
+  if (agentUrl) {
+    useBtn.disabled = false; useBtn.textContent = 'Open agent endpoint';
+    useBtn.onclick = () => { window.open(agentUrl, '_blank', 'noopener'); };
+    document.getElementById('doorUseAgentStatus').textContent = 'Agent endpoint published on CARD';
+  } else {
+    useBtn.disabled = true; useBtn.textContent = 'No agent endpoint on CARD';
+    document.getElementById('doorUseAgentStatus').textContent = 'Not published on this CARD';
+  }
+}
+fetch(CARD_API, { cache: 'no-store' })
+  .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+  .then(renderCard)
+  .catch(e => {
+    console.warn('public CARD unavailable (fail closed)', e);
+    bizTagline.textContent = 'Public CARD unavailable — details are hidden until it loads.';
+    const info = document.getElementById('cardInfo');
+    info.replaceChildren();
+    const item = document.createElement('div'); item.className = 'info-item';
+    const dt = document.createElement('dt'); dt.textContent = 'Public CARD';
+    const dd = document.createElement('dd'); dd.className = 'muted';
+    dd.textContent = 'Unavailable — no details are invented.';
+    item.append(dt, dd); info.append(item);
+    document.getElementById('offers').textContent = 'Public CARD unavailable — offers are hidden.';
+    document.getElementById('doors').querySelectorAll('button').forEach(b => { if (b.id !== 'doorTalk' && b.id !== 'doorChat') b.disabled = true; });
+  });
+
+// ---- Live transcript -------------------------------------------------------
+function clearTranscript() {
+  transcriptLines.replaceChildren();
+  transcriptPanel.hidden = true;
+}
+function addTranscriptLine(role, text) {
+  if (typeof text !== 'string' || !text.trim()) return;
+  transcriptPanel.hidden = false;
+  const line = document.createElement('div');
+  line.className = 'tline ' + (role === 'user' ? 'user' : 'assistant');
+  const tag = document.createElement('span');
+  tag.className = 'trole';
+  tag.textContent = role === 'user' ? 'You' : 'AI';
+  line.append(tag, document.createTextNode(text));
+  transcriptLines.append(line);
+  transcriptLines.scrollTop = transcriptLines.scrollHeight;
+}
+function receiveTranscript(raw) {
+  let ev;
+  try { ev = JSON.parse(raw); } catch (e) { return; }
+  if (!ev || ev.type !== 'transcript') return;
+  addTranscriptLine(ev.role, ev.text);
+}
+let transcriptChannel = null;
+
+// ---- Chat door -------------------------------------------------------------
+let chatHistory = [];
+let chatSessionId = null;
+let chatBusy = false;
+function appendChatLine(role, text) {
+  const box = document.getElementById('chatMessages');
+  const div = document.createElement('div');
+  div.className = 'chat-line ' + (role === 'user' ? 'user' : 'assistant');
+  div.textContent = text;
+  box.append(div);
+  box.scrollTop = box.scrollHeight;
+}
+async function sendChat(text) {
+  const msg = (text || '').trim();
+  if (!msg || chatBusy) return;
+  chatBusy = true;
+  appendChatLine('user', msg);
+  const input = document.getElementById('chatInput');
+  const sendBtn = document.getElementById('chatSend');
+  input.value = ''; sendBtn.disabled = true;
+  const note = document.getElementById('chatNote');
+  note.textContent = 'Thinking…';
+  try {
+    const resp = await fetch(CHAT_API, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: msg, session_id: chatSessionId, history: chatHistory }),
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = await resp.json();
+    if (data.session_id) chatSessionId = data.session_id;
+    if (Array.isArray(data.history)) chatHistory = data.history;
+    appendChatLine('assistant', data.reply || 'No reply returned.');
+    note.textContent = 'Answers grounded in the public CARD.';
+  } catch (e) {
+    console.warn('chat failed', e);
+    appendChatLine('assistant', 'Chat is unavailable right now. Please use the voice call or email the owner.');
+    note.textContent = 'Chat error — nothing was invented.';
+  } finally {
+    chatBusy = false; sendBtn.disabled = false; input.focus();
+  }
+}
+document.getElementById('chatForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  sendChat(document.getElementById('chatInput').value);
+});
+function openChat() {
+  const panel = document.getElementById('chatPanel');
+  panel.hidden = false;
+  panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  document.getElementById('chatInput').focus();
+}
+document.getElementById('doorChat').onclick = openChat;
+document.getElementById('heroChatBtn').onclick = openChat;
+
+if (!agentNpub) { setStatus('Missing ?npub= in URL'); btn.disabled = true; heroCallBtn.disabled = true; throw new Error('no npub'); }
 let agentPubkey;
 try {
   const decoded = nip19.decode(agentNpub);
@@ -90,8 +681,232 @@ try {
   agentPubkey = decoded.data;
 } catch (e) {
   setStatus('Invalid ?npub= in URL');
-  btn.disabled = true;
+  btn.disabled = true; heroCallBtn.disabled = true;
   throw new Error('bad npub');
+}
+
+// ---- WebAudio life cues (all synthesized; no assets) ----------------------
+// The AudioContext is created/resumed inside the Call tap so autoplay policy
+// allows ringback, connected chimes and UI cues. Cue volume stays low and the
+// remote voice is intentionally never routed through these gains.
+let audioCtx = null;
+let cueBus = null;
+let remoteAnalyser = null, remoteSource = null, remoteBuf = null;
+let micAnalyser = null, micSource = null, micBuf = null;
+let uiState = 'idle';
+let ringTimer = null, tickTimer = null;
+let connectedHoldUntil = 0, lastRemoteSpeech = 0, lastMicSpeech = 0;
+let micSpeechStarted = false, thinkingStarted = 0;
+let remoteLevel = 0, micLevel = 0;
+let visualRaf = null, stateTimer = null;
+let inCall = false;
+
+function initAudioCues() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!audioCtx) {
+      audioCtx = new AC();
+      cueBus = audioCtx.createGain();
+      cueBus.gain.value = 0.42;           // subtle overall cue bus
+      cueBus.connect(audioCtx.destination);
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  } catch (e) { console.warn('audio cues unavailable', e); }
+}
+function cueNote(freq, when, dur, type = 'sine', gain = 0.12, endFreq = null) {
+  if (!audioCtx || !cueBus) return;
+  try {
+    const t0 = audioCtx.currentTime + when;
+    const osc = audioCtx.createOscillator(), g = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (endFreq) osc.frequency.exponentialRampToValueAtTime(endFreq, t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(gain, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g); g.connect(cueBus);
+    osc.start(t0); osc.stop(t0 + dur + 0.03);
+  } catch (e) {}
+}
+function cueRingback() {
+  cueNote(349.23, 0, 0.24, 'sine', 0.055);
+  cueNote(440.00, 0.24, 0.32, 'sine', 0.05);
+}
+function cueConnected() {
+  cueNote(523.25, 0, 0.15, 'sine', 0.11);
+  cueNote(783.99, 0.12, 0.28, 'sine', 0.10);
+}
+function cueThinking() { cueNote(659.25, 0, 0.035, 'sine', 0.035); }
+function cueReconnect() {
+  cueNote(440, 0, 0.11, 'sine', 0.08);
+  cueNote(440, 0.17, 0.11, 'sine', 0.08);
+}
+function cueError() {
+  cueNote(330, 0, 0.22, 'triangle', 0.10, 220);
+  cueNote(220, 0.18, 0.30, 'triangle', 0.09, 165);
+}
+function cueMute(muted) {
+  if (muted) cueNote(420, 0, 0.09, 'sine', 0.08, 300);
+  else cueNote(300, 0, 0.09, 'sine', 0.08, 420);
+}
+function cueHangup() {
+  cueNote(392, 0, 0.14, 'sine', 0.08);
+  cueNote(293.66, 0.12, 0.20, 'sine', 0.07);
+}
+function stopRing() { if (ringTimer) { clearInterval(ringTimer); ringTimer = null; } }
+function startRing() {
+  stopRing();
+  cueRingback();
+  ringTimer = setInterval(() => { if (uiState === 'calling') cueRingback(); }, 2600);
+}
+function stopThinkingTicks() { if (tickTimer) { clearInterval(tickTimer); tickTimer = null; } }
+function startThinkingTicks() {
+  if (tickTimer) return;
+  tickTimer = setInterval(() => {
+    if (uiState === 'thinking' && remoteLevel < 0.012) cueThinking();
+  }, 620);
+}
+
+function updateStats() {
+  const t = window.__lastCallTiming;
+  if (!t || t.startedAt == null) { callStats.textContent = ''; return; }
+  const parts = [];
+  if (t.connectedAt != null) parts.push('connected ' + Math.round(t.connectedAt - t.startedAt) + ' ms');
+  if (t.firstAudioAt != null) parts.push('first audio ' + Math.round(t.firstAudioAt - t.startedAt) + ' ms');
+  callStats.textContent = parts.join(' · ');
+}
+
+function setUiState(next, detail = '') {
+  uiState = next;
+  status.dataset.state = next;
+  if (next === 'calling') { setStatus('Calling…'); startRing(); }
+  else if (next === 'connected') { setStatus('Connected'); stopRing(); }
+  else if (next === 'listening') { setStatus('Listening…'); stopRing(); }
+  else if (next === 'thinking') { setStatus('Thinking…'); stopRing(); startThinkingTicks(); thinkingStarted = performance.now(); }
+  else if (next === 'speaking') { setStatus('Speaking…'); stopRing(); stopThinkingTicks(); }
+  else if (next === 'reconnecting') { setStatus('Reconnecting…'); stopRing(); stopThinkingTicks(); }
+  else if (next === 'error') { setStatus(detail || 'Error'); stopRing(); stopThinkingTicks(); }
+  else if (next === 'idle') { setStatus(detail || 'Tap to call'); stopRing(); stopThinkingTicks(); }
+  if (next !== 'thinking') stopThinkingTicks();
+  if (detail && next !== 'error' && next !== 'idle') stateDetail.textContent = detail;
+  if (next === 'error') stateDetail.textContent = detail || 'Call failed';
+  if (next === 'idle') stateDetail.textContent = detail || 'Microphone is off';
+  avatarTile.classList.toggle('speaking', next === 'speaking');
+  avatarCaption.textContent = next === 'speaking' ? 'AI avatar · Speaking' :
+    next === 'thinking' ? 'AI avatar · Thinking' : next === 'listening' ? 'AI avatar · Listening' : 'AI avatar';
+  if (next === 'thinking' || next === 'listening' || next === 'speaking' || next === 'connected' || next === 'reconnecting') {
+    avatarTile.hidden = false;
+    avatarToggle.hidden = true;
+  }
+  updateStats();
+}
+
+function resetAudioTaps() {
+  try { remoteSource?.disconnect(); } catch (e) {}
+  try { micSource?.disconnect(); } catch (e) {}
+  remoteSource = micSource = null;
+  remoteAnalyser = micAnalyser = null;
+  remoteLevel = micLevel = 0;
+}
+function attachRemoteTap(stream) {
+  if (!audioCtx || !stream) return;
+  try {
+    if (remoteSource) remoteSource.disconnect();
+    remoteAnalyser = audioCtx.createAnalyser();
+    remoteAnalyser.fftSize = 1024;
+    remoteAnalyser.smoothingTimeConstant = 0.55;
+    remoteSource = audioCtx.createMediaStreamSource(stream);
+    remoteSource.connect(remoteAnalyser);
+    remoteBuf = new Float32Array(remoteAnalyser.fftSize);
+  } catch (e) { console.warn('remote audio tap unavailable', e); }
+}
+function attachMicTap(stream) {
+  if (!audioCtx || !stream) return;
+  try {
+    if (micSource) micSource.disconnect();
+    micAnalyser = audioCtx.createAnalyser();
+    micAnalyser.fftSize = 1024;
+    micAnalyser.smoothingTimeConstant = 0.5;
+    micSource = audioCtx.createMediaStreamSource(stream);
+    micSource.connect(micAnalyser);
+    micBuf = new Float32Array(micAnalyser.fftSize);
+  } catch (e) { console.warn('mic tap unavailable', e); }
+}
+function readRms(analyser, buf) {
+  if (!analyser || !buf) return 0;
+  analyser.getFloatTimeDomainData(buf);
+  let s = 0;
+  for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
+  return Math.sqrt(s / buf.length);
+}
+function visualLoop() {
+  if (!inCall) { visualRaf = null; return; }
+  const muted = stream?.getAudioTracks?.()[0]?.enabled === false;
+  micLevel = muted ? 0 : readRms(micAnalyser, micBuf);
+  remoteLevel = readRms(remoteAnalyser, remoteBuf);
+  const shownMic = Math.min(1, Math.sqrt(micLevel * 3.2));
+  micBars.forEach((bar, i) => {
+    const gate = Math.min(1, Math.max(0, shownMic * 5 - i));
+    bar.style.transform = `scaleY(${Math.max(0.2, gate).toFixed(2)})`;
+  });
+  micMeter.classList.toggle('active', shownMic > 0.04 && !muted);
+  micMeter.classList.toggle('muted', muted);
+  micLabel.textContent = muted ? 'Mic muted' : (uiState === 'speaking' ? 'Agent speaking' :
+    uiState === 'thinking' ? 'Microphone listening' : 'Mic listening');
+  const shownRemote = Math.min(1, Math.sqrt(remoteLevel * 3.0));
+  orb.style.setProperty('--orbScale', (1 + shownRemote * 0.16).toFixed(3));
+  const phases = [0, 1.1, 2.2, 3.2, 4.1];
+  orbBars.forEach((bar, i) => {
+    const wobble = 0.14 + 0.86 * shownRemote * (0.6 + 0.4 * Math.abs(Math.sin(performance.now() / 140 + phases[i])));
+    bar.style.setProperty('--bar', Math.max(0.12, Math.min(1, wobble)).toFixed(3));
+  });
+  visualRaf = requestAnimationFrame(visualLoop);
+}
+
+function stateWatchdog() {
+  if (!inCall || !pc) return;
+  // Only derive conversational states once the peer connection is up. While
+  // calling/reconnecting (or after an error) the lifecycle state owns the UI.
+  if (!['connected', 'listening', 'thinking', 'speaking'].includes(uiState)) return;
+  const now = performance.now();
+  const muted = stream?.getAudioTracks?.()[0]?.enabled === false;
+  const speakingNow = remoteLevel > 0.013;
+  const micNow = !muted && micLevel > 0.024;
+  if (speakingNow) lastRemoteSpeech = now;
+  if (micNow) { lastMicSpeech = now; micSpeechStarted = true; }
+  if (uiState === 'reconnecting') return;
+  if (now < connectedHoldUntil) return;
+  if (speakingNow || (lastRemoteSpeech && now - lastRemoteSpeech < 420)) {
+    if (uiState !== 'speaking') setUiState('speaking', 'AI is replying');
+    return;
+  }
+  if (uiState === 'speaking') { setUiState('listening', muted ? 'Microphone muted' : 'Go ahead, I am listening'); return; }
+  if (micSpeechStarted && now - lastMicSpeech > 760 && uiState !== 'thinking') {
+    micSpeechStarted = false;
+    setUiState('thinking', 'Finding the answer from the business card');
+    return;
+  }
+  if (uiState === 'thinking') {
+    if (now - thinkingStarted > 14000) setUiState('listening', 'Still listening');
+    return;
+  }
+  if (uiState === 'connected' || uiState === 'listening' || uiState === 'thinking') {
+    if (uiState !== 'listening') setUiState('listening', muted ? 'Microphone muted' : 'Go ahead, I am listening');
+  }
+}
+
+function startUiLoops() {
+  stopUiLoops();
+  inCall = true;
+  visualRaf = requestAnimationFrame(visualLoop);
+  stateTimer = setInterval(stateWatchdog, 120);
+}
+function stopUiLoops() {
+  inCall = false;
+  if (visualRaf) { cancelAnimationFrame(visualRaf); visualRaf = null; }
+  if (stateTimer) { clearInterval(stateTimer); stateTimer = null; }
+  stopRing(); stopThinkingTicks();
 }
 
 const pool = new SimplePool();
@@ -100,8 +915,8 @@ let stream = null;              // microphone, kept across reconnects
 let sessionId = null;           // handed to us by the agent in the answer
 let resumeAttempts = 0;
 let answered = false;
-let ringTimer = null;
-const callTiming = window.__lastCallTiming = { offerSentAt: null, answerAt: null, connectedAt: null, firstAudioAt: null, firstVideoAt: null };
+let ringTimerLegacy = null;
+const callTiming = window.__lastCallTiming = { startedAt: null, offerSentAt: null, answerAt: null, connectedAt: null, firstAudioAt: null, firstVideoAt: null };
 const MAX_RESUME_ATTEMPTS = 3;
 const RING_TIMEOUT_MS = 20000;
 const mySeckey = generateSecretKey();
@@ -121,7 +936,14 @@ function giftWrap(plaintext) {
 async function sendSignal(type, extra = {}) {
   const signal = JSON.stringify({ type, call_id: callId, ...extra });
   const ev = giftWrap(signal);
-  await Promise.allSettled(pool.publish(relayUrls, ev));
+  // Fire to every relay without blocking the caller on a slow/failed relay:
+  // one healthy relay is enough, and nostr-tools publishes concurrently.
+  try {
+    const results = pool.publish(relayUrls, ev);
+    (Array.isArray(results) ? results : [results]).forEach(p => p && p.catch?.(() => {}));
+  } catch (e) {
+    console.warn('signal publish failed', type, e);
+  }
 }
 
 function decryptSignal(ev) {
@@ -207,10 +1029,14 @@ function subscribeSignals() {
             // The agent refused this call (identity/binding rule). Stop here:
             // reconnecting would only be refused again.
             hungUp = true;
-            cleanup(); setStatus(refusalText(reason.slice('refused:'.length)));
+            cleanup();
+            cueError();
+            setUiState('error', refusalText(reason.slice('refused:'.length)));
             return;
           }
-          cleanup(); setStatus('Call ended');
+          cleanup();
+          setUiState('idle', 'Call ended');
+          setStatus('Call ended');
         }
       }});
 }
@@ -218,16 +1044,17 @@ function subscribeSignals() {
 // Unknown/missing CARD or a dead relay leaves a caller ringing forever.
 // Fail closed with a clear status and tear the peer connection down.
 function clearRingTimer() {
-  if (ringTimer) { clearTimeout(ringTimer); ringTimer = null; }
+  if (ringTimerLegacy) { clearTimeout(ringTimerLegacy); ringTimerLegacy = null; }
 }
 function armRingTimer() {
   clearRingTimer();
-  ringTimer = setTimeout(() => {
-    ringTimer = null;
+  ringTimerLegacy = setTimeout(() => {
+    ringTimerLegacy = null;
     if (hungUp || answered || !pc) return;
     hungUp = true;
     cleanup();
-    setStatus('No answer — unknown or unreachable business (check ?npub= and relay)');
+    cueError();
+    setUiState('error', 'No answer — Error: unknown or unreachable business (check ?npub= and relay)');
   }, RING_TIMEOUT_MS);
 }
 
@@ -242,14 +1069,24 @@ async function openPeer(resuming) {
   // Ask the agent for its avatar/video track. recvonly never sends our camera:
   // the endpoint only attaches video when the offer carries m=video.
   pc.addTransceiver('video', { direction: 'recvonly' });
+  // Optional live transcript on the encrypted peer connection (no relay).
+  try {
+    transcriptChannel = pc.createDataChannel('transcript');
+    transcriptChannel.onopen = () => { transcriptPanel.hidden = false; };
+    transcriptChannel.onmessage = e => receiveTranscript(e.data);
+  } catch (e) { transcriptChannel = null; }
   pc.ontrack = e => {
     if (e.track.kind === 'video') {
       if (callTiming.firstVideoAt == null) callTiming.firstVideoAt = performance.now();
       remoteVideo.srcObject = e.streams[0];
+      avatarTile.classList.add('has-video');
       avatarTile.hidden = false;
     } else {
       if (callTiming.firstAudioAt == null) callTiming.firstAudioAt = performance.now();
       remoteAudio.srcObject = e.streams[0];
+      remoteAudio.play().catch(() => {});
+      attachRemoteTap(e.streams[0]);
+      updateStats();
     }
   };
   pc.onicecandidate = e => {
@@ -261,7 +1098,13 @@ async function openPeer(resuming) {
       resumeAttempts = 0;
       callTiming.connectedAt = performance.now();
       if (callTiming.offerSentAt != null) console.debug('connect_ms', Math.round(callTiming.connectedAt - callTiming.offerSentAt));
-      setStatus('Connected — you can talk');
+      avatarTile.hidden = false;
+      if (uiState !== 'connected') {
+        connectedHoldUntil = performance.now() + 900;
+        setUiState('connected', 'You can talk now; the AI will answer aloud');
+        cueConnected();
+      }
+      updateStats();
     }
     if ((state === 'failed' || state === 'disconnected') && !hungUp) scheduleResume(state);
   };
@@ -271,7 +1114,7 @@ async function openPeer(resuming) {
   const extra = { sdp: offer.sdp };
   if (inviteToken) extra.invite = inviteToken;
   if (resuming && sessionId) extra.reason = 'resume:' + sessionId;
-  setStatus(resuming ? 'Reconnecting…' : 'Ringing…');
+  stateDetail.textContent = resuming ? `Reconnecting (attempt ${resumeAttempts}/${MAX_RESUME_ATTEMPTS})…` : 'Ringing the AI Front Desk…';
   armRingTimer();
   callTiming.offerSentAt = performance.now();
   await sendSignal('offer', extra);
@@ -280,11 +1123,16 @@ async function openPeer(resuming) {
 function scheduleResume(state) {
   if (hungUp) return;
   if (!sessionId || resumeAttempts >= MAX_RESUME_ATTEMPTS) {
-    setStatus(state === 'disconnected' ? 'Connection lost' : 'Call dropped');
+    hungUp = true;
+    cleanup();
+    cueError();
+    setUiState('error', 'Error — ' + (state === 'disconnected' ? 'connection lost' : 'call dropped'));
     return;
   }
   resumeAttempts += 1;
-  setStatus(`Reconnecting (${resumeAttempts}/${MAX_RESUME_ATTEMPTS})…`);
+  connectedHoldUntil = 0;
+  setUiState('reconnecting', `Reconnecting (attempt ${resumeAttempts}/${MAX_RESUME_ATTEMPTS})…`);
+  cueReconnect();
   const old = pc; pc = null;
   old?.close();
   setTimeout(() => openPeer(true).catch(e => {
@@ -292,41 +1140,94 @@ function scheduleResume(state) {
   }), 1200 * resumeAttempts);
 }
 
-btn.onclick = async () => {
-  if (pc || stream) { await hangup(); return; }
+muteBtn.onclick = () => {
+  const track = stream?.getAudioTracks?.()[0];
+  if (!track) return;
+  track.enabled = !track.enabled;
+  const muted = !track.enabled;
+  muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+  muteBtn.classList.toggle('muted', muted);
+  cueMute(muted);
+  stateDetail.textContent = muted ? 'Microphone muted' : 'Microphone on';
+};
+
+avatarMin.onclick = () => { avatarTile.hidden = true; avatarToggle.hidden = false; };
+avatarToggle.onclick = () => { avatarTile.hidden = false; avatarToggle.hidden = true; };
+
+async function startCall() {
+  if (pc || stream) { document.getElementById('liveCall').scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+  initAudioCues();
   btn.disabled = true;
+  callTiming.startedAt = performance.now();
+  callTiming.offerSentAt = callTiming.answerAt = callTiming.connectedAt = callTiming.firstAudioAt = callTiming.firstVideoAt = null;
+  clearTranscript();
+  setUiState('calling', 'Requesting microphone permission…');
   try {
-    setStatus('Getting microphone…');
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    attachMicTap(stream);
     hungUp = false; sessionId = null; resumeAttempts = 0;
+    muteBtn.hidden = false; muteBtn.textContent = 'Mute'; muteBtn.classList.remove('muted');
+    micMeter.hidden = false;
     subscribeSignals();
+    startUiLoops();
     await openPeer(false);
     btn.disabled = false;
     btn.textContent = '📴 Hang up';
     btn.classList.add('hangup');
   } catch (e) {
-    setStatus('Failed: ' + (e?.message ?? e?.toString() ?? JSON.stringify(e))); console.error('call error', e);
-    btn.disabled = false;
+    const reason = e?.message ?? e?.toString?.() ?? 'microphone unavailable';
+    console.error('call error', e);
     cleanup();
+    cueError();
+    setUiState('error', 'Error — ' + reason);
+    btn.disabled = false;
   }
+}
+btn.onclick = () => {
+  if (pc || stream) hangup();
+  else startCall();
+};
+heroCallBtn.onclick = () => {
+  document.getElementById('liveCall').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (!pc && !stream) startCall();
+};
+document.getElementById('doorTalk').onclick = () => {
+  document.getElementById('liveCall').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (!pc && !stream) startCall();
 };
 
 async function hangup() {
   if (hungUp) return; hungUp = true;
   try { await sendSignal('hangup', { reason: 'caller hangup' }); } catch {}
-  cleanup(); setStatus('Call ended');
+  cleanup();
+  cueHangup();
+  setUiState('idle', 'Call ended');
+  setStatus('Call ended');
 }
 
 function cleanup() {
   clearRingTimer();
+  stopUiLoops();
   sub?.close(); sub = null;
+  try { transcriptChannel?.close(); } catch {}
+  transcriptChannel = null;
   pc?.close(); pc = null;
   stream?.getTracks().forEach(t => t.stop()); stream = null;
+  resetAudioTaps();
   avatarTile.hidden = true;
+  avatarToggle.hidden = true;
+  avatarTile.classList.remove('has-video', 'speaking');
   remoteVideo.srcObject = null;
+  remoteAudio.srcObject = null;
+  micMeter.hidden = true;
+  muteBtn.hidden = true;
+  muteBtn.textContent = 'Mute';
+  muteBtn.classList.remove('muted');
   btn.textContent = '📞 Call';
   btn.classList.remove('hangup');
   hungUp = false; sessionId = null; resumeAttempts = 0; answered = false;
+  connectedHoldUntil = lastRemoteSpeech = lastMicSpeech = 0;
+  micSpeechStarted = false;
 }
 window.addEventListener('beforeunload', () => { if (pc) sendSignal('hangup', { reason: 'page close' }).catch(()=>{}); });
 </script>

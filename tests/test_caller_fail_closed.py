@@ -91,6 +91,16 @@ def test_shipped_caller_page_contract():
     assert 'aria-label="AI avatar"' in html and ">AI</span>" in html
     assert "addTransceiver('video'" in html
     assert "direction: 'recvonly'" in html
+    # Synthesized WebAudio life cues + visible state labels (no audio assets).
+    assert 'id="status" data-state="idle"' in html
+    for state in ("calling", "connected", "listening", "thinking",
+                  "speaking", "reconnecting", "error"):
+        assert state in html
+    for cue in ("initAudioCues", "cueRingback", "cueConnected",
+                "cueThinking", "cueReconnect", "cueError", "cueMute",
+                "cueHangup", "stateWatchdog"):
+        assert cue in html
+    assert "<audio" in html and "id=\"micMeter\"" in html
 
 
 async def test_endpoint_without_card_refuses_before_media(monkeypatch):

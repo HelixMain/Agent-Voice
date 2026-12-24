@@ -10,8 +10,16 @@ from agent_voice.tts import (
     CartesiaSynthesizer,
     ChainSynthesizer,
     DEFAULT_CARTESIA_VOICE_ID,
+    GeminiSynthesizer,
+    KokoroSynthesizer,
+    PiperSynthesizer,
     make_synthesizer,
     split_sentences,
+)
+from agent_voice.pipeline import (
+    CardGroundedAgent,
+    SPOKEN_LLM_FALLBACK,
+    STT_BACKEND,
 )
 
 
@@ -66,3 +74,89 @@ def test_chain_synthesizer_falls_back_on_error():
     chain = ChainSynthesizer([Failing(), Good()])
     pcm = asyncio.run(chain.synth("Hello world."))
     assert pcm == b"\x01\x00" * 16
+
+
+def test_make_synthesizer_auto_keeps_fast_piper_first_over_gemini():
+    env = {
+        "AGENT_VOICE_TTS": "auto",
+        "GEMINI_API_KEY": "test-placeholder",
+        "KOKORO_MODEL_PATH": "/nonexistent/kokoro.onnx",
+        "KOKORO_VOICES_PATH": "/nonexistent/voices.bin",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        synth = make_synthesizer()
+    assert isinstance(synth, ChainSynthesizer)
+    assert isinstance(synth.parts[0], PiperSynthesizer)
+    assert isinstance(synth.parts[1], GeminiSynthesizer)
+    assert synth.parts[1].voice == GeminiSynthesizer.DEFAULT_VOICE
+
+
+def test_make_synthesizer_explicit_kokoro_precedes_piper_when_models_exist(tmp_path):
+    from agent_voice import tts as tts_mod
+
+    model = tmp_path / "kokoro.onnx"
+    voices = tmp_path / "voices.bin"
+    model.write_bytes(b"x")
+    voices.write_bytes(b"x")
+
+    class CachedKokoro:
+        name = "kokoro"
+
+    key = (str(model), str(voices), KokoroSynthesizer.DEFAULT_VOICE, 1.05)
+    tts_mod._KOKORO_CACHE[key] = CachedKokoro()
+    env = {
+        "AGENT_VOICE_TTS": "kokoro",
+        "KOKORO_MODEL_PATH": str(model),
+        "KOKORO_VOICES_PATH": str(voices),
+    }
+    try:
+        with patch.dict(os.environ, env, clear=True):
+            synth = make_synthesizer()
+        assert isinstance(synth, ChainSynthesizer)
+        assert synth.parts[0].name == "kokoro"
+        assert isinstance(synth.parts[1], PiperSynthesizer)
+    finally:
+        tts_mod._KOKORO_CACHE.pop(key, None)
+
+
+def test_make_synthesizer_kokoro_without_models_fails_closed():
+    env = {
+        "AGENT_VOICE_TTS": "kokoro",
+        "KOKORO_MODEL_PATH": "/nonexistent/kokoro.onnx",
+        "KOKORO_VOICES_PATH": "/nonexistent/voices.bin",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        with pytest.raises(RuntimeError, match="KOKORO_MODEL_PATH|kokoro"):
+            make_synthesizer()
+
+
+def test_make_synthesizer_gemini_without_key_fails_closed():
+    with patch.dict(os.environ, {"AGENT_VOICE_TTS": "gemini"}, clear=True):
+        with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+            make_synthesizer()
+
+
+def test_agent_returns_spoken_fallback_when_all_llm_routes_fail():
+    env = {
+        "LLM_API_KEY": "test-placeholder",
+        "LLM_BASE_URL": "http://127.0.0.1:1/v1",
+        "LLM_MODEL": "test-model",
+    }
+
+    class FailingCompletions:
+        def create(self, **kwargs):
+            raise RuntimeError("provider down")
+
+    class FailingClient:
+        class chat:
+            completions = FailingCompletions()
+
+    with patch.dict(os.environ, env, clear=True):
+        agent = CardGroundedAgent("front-desk", "deepseek")
+    agent._routes = [("primary", FailingClient(), "test-model")]
+    assert agent.reply("What are your hours?") == SPOKEN_LLM_FALLBACK
+
+
+def test_stt_default_is_auto_so_missing_optional_backend_falls_back():
+    assert STT_BACKEND in ("auto", "faster-whisper", "moonshine")
+

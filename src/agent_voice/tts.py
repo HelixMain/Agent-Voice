@@ -1,17 +1,15 @@
 """Local sovereign TTS for the voice agent.
 
-edge-tts (Microsoft) began failing at the WSS handshake with 403 from this
-host: the datacenter IP is refused, and 7.2.8 is already the newest release,
-so no version bump fixes it. A voice agent that cannot speak is not a voice
-agent — so speech runs on Piper (ONNX; onnxruntime is already a dependency):
-local, offline, and not revocable by a third party.
-
-make_synthesizer() returns Piper when a voice model is present and chains
-edge-tts behind it, so this can never regress into "no speech at all".
+Auto prioritizes a fast, clear local Piper voice (ONNX; offline). Neural
+engines are opt-in via AGENT_VOICE_TTS: Cartesia when its key is set, Kokoro
+(local ONNX; natural but higher latency on this CPU), or Gemini preview TTS
+(natural; free-tier 429s under multi-turn load). Piper remains the fallback
+so a network/quota failure can never leave the caller in silence.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import fractions
 import io
 import json
@@ -46,7 +44,7 @@ except ImportError:  # pragma: no cover
     HAS_AV = False
 
 OUT_RATE = 48000
-DEFAULT_PIPER_VOICE = "/opt/agent-voice/voices/en_US-lessac-medium.onnx"
+DEFAULT_PIPER_VOICE = "/opt/helixmain/models/piper/en_US-hfc_female-medium.onnx"
 # Repo-bundled fallback voice (voices/ at the repo root), used when the
 # live-host /opt copy is absent so a fresh checkout can still speak.
 _BUNDLED_PIPER_VOICE = Path(__file__).resolve().parents[2] / "voices" / "en_US-lessac-medium.onnx"
@@ -191,12 +189,115 @@ class CartesiaSynthesizer:
         return await loop.run_in_executor(None, self._synth_blocking, text)
 
 
+class GeminiSynthesizer:
+    """Google Gemini neural TTS -> 48 kHz mono s16 PCM.
+
+    Uses the already-provisioned GEMINI_API_KEY (same key as the Gemini
+    OpenAI-compatible LLM route) when available. It is a natural neural voice
+    and lives behind the same registry/env switch as every other engine.
+    """
+
+    name = "gemini"
+    DEFAULT_MODEL = "gemini-2.5-flash-preview-tts"
+    DEFAULT_VOICE = "Kore"
+
+    def __init__(self, api_key: str, voice: str = DEFAULT_VOICE,
+                 model_id: str = DEFAULT_MODEL):
+        self.api_key = api_key
+        self.voice = voice or self.DEFAULT_VOICE
+        self.model_id = model_id or self.DEFAULT_MODEL
+
+    def _synth_blocking(self, text: str) -> bytes:
+        payload = json.dumps({
+            "contents": [{"role": "user", "parts": [{"text": text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": self.voice}
+                    }
+                },
+            },
+        }).encode("utf-8")
+        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+               + self.model_id + ":generateContent?key=" + self.api_key)
+        req = urllib.request.Request(
+            url, data=payload,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+        part = data["candidates"][0]["content"]["parts"][0]
+        inline = part.get("inlineData") or part.get("inline_data") or {}
+        pcm = base64.b64decode(inline.get("data") or "")
+        if not pcm:
+            return b""
+        mime = str(inline.get("mimeType") or inline.get("mime_type") or "")
+        m = re.search(r"rate=(\d+)", mime)
+        rate = int(m.group(1)) if m else 24000
+        return resample_s16(pcm, rate, OUT_RATE)
+
+    async def synth(self, text: str) -> bytes:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._synth_blocking, text)
+
+
+class KokoroSynthesizer:
+    """Kokoro-82M neural TTS (local ONNX) -> 48 kHz mono s16 PCM.
+
+    Natural neural voice, offline and quota-free, with much lower latency
+    than the preview Gemini TTS endpoint. Model files default to the
+    persistent host model directory and can be overridden by env.
+    """
+
+    name = "kokoro"
+    DEFAULT_MODEL = "/opt/helixmain/models/kokoro/kokoro-v1.0.onnx"
+    DEFAULT_VOICES = "/opt/helixmain/models/kokoro/voices-v1.0.bin"
+    DEFAULT_VOICE = "af_heart"
+
+    def __init__(self, model_path: str, voices_path: str,
+                 voice: str = DEFAULT_VOICE, speed: float = 1.05):
+        from kokoro_onnx import Kokoro
+
+        t0 = time.time()
+        self.voice = voice or self.DEFAULT_VOICE
+        self.speed = float(speed)
+        self._kokoro = Kokoro(model_path, voices_path)
+        log.info("kokoro voice loaded: %s (%s, %.1fs)",
+                 self.voice, os.path.basename(model_path), time.time() - t0)
+
+    def _synth_blocking(self, text: str) -> bytes:
+        import numpy as np
+
+        text = normalize(text)
+        samples, rate = self._kokoro.create(
+            text, voice=self.voice, speed=self.speed, lang="en-us")
+        arr = np.asarray(samples, dtype=np.float32)
+        pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+        return resample_s16(pcm, int(rate), OUT_RATE)
+
+    async def synth(self, text: str) -> bytes:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._synth_blocking, text)
+
+
+_KOKORO_CACHE: dict = {}
+
+
+def _kokoro_paths() -> tuple[str, str]:
+    model = (os.environ.get("KOKORO_MODEL_PATH", "").strip()
+             or KokoroSynthesizer.DEFAULT_MODEL)
+    voices = (os.environ.get("KOKORO_VOICES_PATH", "").strip()
+              or KokoroSynthesizer.DEFAULT_VOICES)
+    return model, voices
+
+
 class ChainSynthesizer:
     """Try each synthesizer in order; the first non-empty PCM wins."""
 
     def __init__(self, parts):
         self.parts = parts
         self.name = "+".join(p.name for p in parts)
+        self.last_used = None
 
     async def synth(self, text: str) -> bytes:
         last = None
@@ -204,6 +305,7 @@ class ChainSynthesizer:
             try:
                 pcm = await p.synth(text)
                 if pcm:
+                    self.last_used = p.name
                     return pcm
                 log.warning("tts %s returned no audio", p.name)
             except Exception as e:
@@ -215,14 +317,20 @@ class ChainSynthesizer:
 
 
 def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
-    """Build the synthesizer chain.
+    """Build the synthesizer chain, best available first.
 
-    AGENT_VOICE_TTS        auto (default) | cartesia | piper | edge
-    AGENT_VOICE_PIPER_VOICE  path to a .onnx voice (default below)
-    AGENT_VOICE_TTS_VOICE    edge-tts voice name (fallback)
-    CARTESIA_API_KEY         enables Cartesia neural voice first (when auto|cartesia)
-    CARTESIA_VOICE_ID        Cartesia voice UUID (default: Colby)
-    CARTESIA_MODEL           Cartesia model id (default: sonic-2)
+    AGENT_VOICE_TTS           auto (default) | cartesia | kokoro | gemini | piper | edge
+    AGENT_VOICE_PIPER_VOICE   path to a .onnx voice (default below)
+    AGENT_VOICE_TTS_VOICE     edge-tts voice name (fallback)
+    CARTESIA_API_KEY          enables Cartesia neural voice (highest priority)
+    CARTESIA_VOICE_ID         Cartesia voice UUID (default: Colby)
+    CARTESIA_MODEL            Cartesia model id (default: sonic-2)
+    KOKORO_MODEL_PATH         path to kokoro-v1.0.onnx (default below)
+    KOKORO_VOICES_PATH        path to voices-v1.0.bin (default below)
+    KOKORO_VOICE              Kokoro voice name (default: af_heart)
+    GEMINI_API_KEY            enables Gemini neural TTS (also accepts GEMINI_AI_STUDIO)
+    GEMINI_TTS_VOICE          Gemini prebuilt voice name (default: Kore)
+    GEMINI_TTS_MODEL          Gemini TTS model id (default: 2.5 flash preview TTS)
     """
     prefer = (prefer if prefer is not None
               else os.environ.get("AGENT_VOICE_TTS", "auto")).lower()
@@ -243,7 +351,42 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
     elif prefer == "cartesia":
         raise RuntimeError("AGENT_VOICE_TTS=cartesia but CARTESIA_API_KEY is unset")
 
-    if prefer in ("auto", "piper"):
+    # Explicitly selected neural engines run first; auto keeps the fast local
+    # Piper voice first so first-audio latency stays sub-second.
+    if prefer == "kokoro":
+        kokoro_model, kokoro_voices = _kokoro_paths()
+        if not (os.path.exists(kokoro_model) and os.path.exists(kokoro_voices)):
+            raise RuntimeError(
+                f"AGENT_VOICE_TTS=kokoro but model files are missing at "
+                f"{kokoro_model} / {kokoro_voices}")
+        try:
+            k_voice = (os.environ.get("KOKORO_VOICE", "").strip()
+                       or KokoroSynthesizer.DEFAULT_VOICE)
+            k_speed = float(os.environ.get("KOKORO_SPEED", "1.05"))
+            k_key = (kokoro_model, kokoro_voices, k_voice, k_speed)
+            synth = _KOKORO_CACHE.get(k_key)
+            if synth is None:
+                synth = KokoroSynthesizer(kokoro_model, kokoro_voices,
+                                          voice=k_voice, speed=k_speed)
+                _KOKORO_CACHE[k_key] = synth
+            parts.append(synth)
+        except Exception as e:
+            raise RuntimeError(f"AGENT_VOICE_TTS=kokoro failed to load: {e}") from e
+
+    gemini_key = (os.environ.get("GEMINI_API_KEY", "").strip()
+                  or os.environ.get("GEMINI_AI_STUDIO", "").strip())
+    if prefer == "gemini" and not gemini_key:
+        raise RuntimeError("AGENT_VOICE_TTS=gemini but GEMINI_API_KEY is unset")
+    if prefer == "gemini" and gemini_key:
+        parts.append(GeminiSynthesizer(
+            api_key=gemini_key,
+            voice=os.environ.get("GEMINI_TTS_VOICE", GeminiSynthesizer.DEFAULT_VOICE).strip()
+            or GeminiSynthesizer.DEFAULT_VOICE,
+            model_id=os.environ.get("GEMINI_TTS_MODEL", GeminiSynthesizer.DEFAULT_MODEL).strip()
+            or GeminiSynthesizer.DEFAULT_MODEL,
+        ))
+
+    if prefer in ("auto", "piper", "cartesia", "gemini", "kokoro"):
         if os.path.exists(model):
             try:
                 synth = _PIPER_CACHE.get(model)
@@ -256,7 +399,17 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
         elif prefer == "piper":
             raise RuntimeError(f"AGENT_VOICE_TTS=piper but no model at {model}")
         else:
-            log.info("no piper model at %s; using edge-tts", model)
+            log.info("no piper model at %s; using fallback TTS", model)
+
+    # Network neural fallback only when local Piper cannot synthesize.
+    if prefer == "auto" and gemini_key:
+        parts.append(GeminiSynthesizer(
+            api_key=gemini_key,
+            voice=os.environ.get("GEMINI_TTS_VOICE", GeminiSynthesizer.DEFAULT_VOICE).strip()
+            or GeminiSynthesizer.DEFAULT_VOICE,
+            model_id=os.environ.get("GEMINI_TTS_MODEL", GeminiSynthesizer.DEFAULT_MODEL).strip()
+            or GeminiSynthesizer.DEFAULT_MODEL,
+        ))
 
     if prefer in ("auto", "edge"):
         try:

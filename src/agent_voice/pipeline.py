@@ -407,6 +407,9 @@ class QueueAudioTrack(AudioStreamTrack):
         self._timestamp = 0
         self._start: float | None = None
         self._level = 0.0  # 0..1 amplitude of the latest 20 ms frame
+        # Incremented by clear(); a streaming reply checks this so barge-in
+        # also cancels speech that is still being synthesized.
+        self.epoch = 0
 
     def level(self) -> float:
         """Speech amplitude of the latest frame (drives the placeholder avatar)."""
@@ -428,6 +431,7 @@ class QueueAudioTrack(AudioStreamTrack):
         """
         dropped = self.queued_seconds()
         self._buf.clear()
+        self.epoch += 1
         return dropped
 
     async def recv(self):
@@ -488,7 +492,8 @@ _STT_CACHE: dict = {}
 #   moonshine-BASE       1.2%     4.9%    11.0%     5.7%
 # faster-whisper is kept as the fallback (AGENT_VOICE_STT_BACKEND=faster-whisper).
 # Numbers: ~/docs/voice-agent-bench-2026-10-13.md
-STT_BACKEND = os.environ.get("AGENT_VOICE_STT_BACKEND", "moonshine").strip().lower()
+STT_BACKEND = os.environ.get("AGENT_VOICE_STT_BACKEND", "auto").strip().lower()
+STT_MODEL_DEFAULT = os.environ.get("AGENT_VOICE_STT_MODEL", "base.en").strip() or "base.en"
 
 # moonshine model architecture (BASE | TINY | SMALL_STREAMING | MEDIUM_STREAMING | ...).
 # Do NOT drop to TINY for phone-band audio: it measured 11.0% WER vs BASE's 5.7%, e.g.
@@ -577,17 +582,30 @@ class Transcriber:
     """Speech-to-text. `model` is the faster-whisper size when the fallback is in use;
     the moonshine architecture comes from AGENT_VOICE_MOONSHINE_ARCH."""
 
-    def __init__(self, model="base"):
-        self._name = model
+    def __init__(self, model=None):
+        self._name = model or STT_MODEL_DEFAULT
         self._backend = STT_BACKEND
-        self._model = _STT_CACHE.get((self._backend, self._name))
+        self._model = (_STT_CACHE.get((self._backend, self._name))
+                       if self._backend not in ("", "auto") else None)
+
+    def _resolve_backend(self) -> str:
+        backend = self._backend
+        if backend in ("", "auto"):
+            try:
+                import moonshine_voice  # noqa: F401
+                backend = "moonshine"
+            except ImportError:
+                backend = "faster-whisper"
+        return backend
 
     def _load(self):
-        key = (self._backend, self._name)
+        backend = self._resolve_backend()
+        self._backend = backend
+        key = (backend, self._name)
         self._model = _STT_CACHE.get(key)
         if self._model is not None:
             return
-        if self._backend == "moonshine":
+        if backend == "moonshine":
             import moonshine_voice as mv
             arch = getattr(mv.ModelArch, STT_MOONSHINE_ARCH)
             path, resolved = mv.get_model_for_language("en", arch)
@@ -618,13 +636,30 @@ class Transcriber:
 
 
 
+SPOKEN_LLM_FALLBACK = (
+    "I'm sorry, I'm having a little trouble answering that right now. "
+    "Could you please try again, or leave your number for a callback?"
+)
+
+
+def _llm_timeout() -> float:
+    try:
+        return max(1.0, float(os.environ.get("LLM_TIMEOUT_SECONDS", "8")))
+    except (TypeError, ValueError):
+        return 8.0
+
+
 class CardGroundedAgent:
     """LLM agent with a CARD-compiled system prompt.
 
     backend:
-      "deepseek" — uses DEEPSEEK_API_KEY (legacy)
+      "deepseek" — uses DEEPSEEK_API_KEY or LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
       "generic"  — uses LLM_API_KEY / LLM_BASE_URL / LLM_MODEL (OpenAI-compat)
       "echo"     — dry-run, echoes input
+
+    A failing primary route never leaves the caller in silence: if an
+    OPENROUTER_API_KEY is configured, try that route, then return a short
+    spoken apology so TTS still answers the caller.
     """
 
     def __init__(self, bot_name, backend="deepseek", card=None,
@@ -644,23 +679,36 @@ class CardGroundedAgent:
                 "Keep replies to one or two short spoken sentences.")
         self._client = None
         self._model = "deepseek-chat"
-        if backend == "deepseek":
-            api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("LLM_API_KEY")
-            if not api_key:
-                raise RuntimeError("DEEPSEEK_API_KEY or LLM_API_KEY is not set")
+        self._routes = []
+        timeout = _llm_timeout()
+        if backend in ("deepseek", "generic"):
+            if backend == "deepseek":
+                api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("LLM_API_KEY")
+                base_url = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com")
+                default_model = "deepseek-chat"
+            else:
+                api_key = os.environ.get("LLM_API_KEY")
+                base_url = os.environ.get("LLM_BASE_URL")
+                default_model = "gemini-3.8-flash"
+            if not api_key or not base_url:
+                raise RuntimeError("LLM_API_KEY and LLM_BASE_URL must be set")
             from openai import OpenAI
             self._client = OpenAI(
-                api_key=api_key,
-                base_url=os.environ.get("LLM_BASE_URL", "https://api.deepseek.com"))
-            self._model = os.environ.get("LLM_MODEL", "deepseek-chat")
-        elif backend == "generic":
-            api_key = os.environ.get("LLM_API_KEY")
-            base_url = os.environ.get("LLM_BASE_URL")
-            if not api_key or not base_url:
-                raise RuntimeError("LLM_API_KEY and LLM_BASE_URL must be set for generic backend")
-            from openai import OpenAI
-            self._client = OpenAI(api_key=api_key, base_url=base_url)
-            self._model = os.environ.get("LLM_MODEL", "gemini-3.8-flash")
+                api_key=api_key, base_url=base_url,
+                timeout=timeout, max_retries=0)
+            self._model = os.environ.get("LLM_MODEL", default_model)
+            self._routes.append(("primary", self._client, self._model))
+            or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+            if or_key and "openrouter.ai" not in base_url:
+                or_base = os.environ.get(
+                    "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+                or_model = (os.environ.get("OPENROUTER_MODEL", "openrouter/free")
+                            .strip() or "openrouter/free")
+                self._routes.append((
+                    "openrouter",
+                    OpenAI(api_key=or_key, base_url=or_base,
+                           timeout=timeout, max_retries=0),
+                    or_model))
         elif backend != "echo":
             raise ValueError(f"unknown backend: {backend}")
 
@@ -678,13 +726,27 @@ class CardGroundedAgent:
             if not self.history:
                 return f"You said: {text}"
             return f"You said: {text} (continuing, {len(self.history)} earlier turn(s))"
-        resp = self._client.chat.completions.create(
-            model=self._model,
-            messages=self.messages(text),
-            max_tokens=150,
-            temperature=0.7,
-        )
-        return (resp.choices[0].message.content or "").strip()
+        for label, client, model in self._routes:
+            try:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=self.messages(text),
+                    max_tokens=120,
+                    temperature=0.3,
+                )
+                answer = (resp.choices[0].message.content or "").strip()
+                if answer:
+                    if label != "primary":
+                        log.info("llm answered via fallback route %s (%s)", label, model)
+                    return answer
+                log.warning("llm %s route returned an empty reply", label)
+            except Exception as e:
+                log.warning("llm %s route failed: %s status=%s",
+                            label, type(e).__name__, getattr(e, "status_code", None))
+        if self._routes:
+            log.warning("llm all routes failed; using spoken fallback")
+            return SPOKEN_LLM_FALLBACK
+        return SPOKEN_LLM_FALLBACK
 
 
 class Synthesizer:
@@ -710,9 +772,10 @@ class VoicePipeline:
     HISTORY_LIMIT = 20
 
     def __init__(self, bot_name, outbound: QueueAudioTrack,
-                 agent_backend="deepseek", stt_model="base",
+                 agent_backend="deepseek", stt_model=None,
                  tts_voice="en-US-AriaNeural", card=None, agent_system=None,
-                 history: list | None = None, on_turn=None):
+                 history: list | None = None, on_turn=None,
+                 on_transcript=None):
         self.bot_name = bot_name
         self.outbound = outbound
         self.card = card if isinstance(card, dict) else {}
@@ -722,6 +785,9 @@ class VoicePipeline:
         # the session record can keep them for the next reconnect.
         self.history = history if history is not None else []
         self._on_turn = on_turn
+        # Optional live transcript callback: receives small JSON-able events
+        # for the WebRTC "transcript" data channel (never breaks a turn).
+        self.on_transcript = on_transcript
         self.agent = CardGroundedAgent(
             bot_name, agent_backend, card=card, system=agent_system,
             history=self.history)
@@ -775,6 +841,7 @@ class VoicePipeline:
             if not text:
                 return
             log.info(f"[{self.bot_name}] heard: {text} (rms={level:.0f}, stt_ms={stt_ms:.0f})")
+            self._emit_transcript("user", text, kind="utterance")
             try:
                 t_llm = time.perf_counter()
                 reply = await loop.run_in_executor(None, self.agent.reply, text)
@@ -786,6 +853,7 @@ class VoicePipeline:
                 return
             log.info(f"[{self.bot_name}] says: {reply} (llm_ms={llm_ms:.0f})")
             self._remember_turn(text, reply)
+            self._emit_transcript("assistant", reply, kind="reply")
             try:
                 from .tts import split_sentences
                 chunks = split_sentences(reply) or [reply]
@@ -802,15 +870,22 @@ class VoicePipeline:
                         return
                     break
                 if pcm48:
+                    # Keep samples 16-bit aligned (S2S speechQueue lesson):
+                    # an odd byte corrupts every following sample as static.
+                    pcm48 = pcm48[: len(pcm48) & ~1]
+                    if not pcm48:
+                        continue
                     if tts_ttfa_ms is None:
                         tts_ttfa_ms = (time.perf_counter() - t_tts) * 1000
                     self.outbound.put_pcm(pcm48)
             total_ms = (time.perf_counter() - t_turn) * 1000
+            used_tts = (getattr(self.tts, "last_used", None)
+                        or getattr(self.tts, "name", type(self.tts).__name__))
             log.info(
                 f"[{self.bot_name}] turn timing: stt_ms={stt_ms:.0f} llm_ms={llm_ms:.0f} "
                 f"tts_ttfa_ms={tts_ttfa_ms if tts_ttfa_ms is not None else -1:.0f} "
                 f"total_ms={total_ms:.0f} chunks={len(chunks)} "
-                f"tts={getattr(self.tts, 'name', type(self.tts).__name__)}"
+                f"tts={used_tts}"
             )
 
     def _remember_turn(self, user: str, assistant: str) -> None:
@@ -824,6 +899,22 @@ class VoicePipeline:
                 self._on_turn(user, assistant)
             except Exception as e:  # reporting must never break a turn
                 log.warning(f"[{self.bot_name}] on_turn report failed: {e}")
+
+    def set_transcript_callback(self, callback) -> None:
+        """Point transcript events at the current call's data channel."""
+        self.on_transcript = callback
+
+    def _emit_transcript(self, role: str, text: str, kind: str = "") -> None:
+        cb = self.on_transcript
+        if cb is None or not text:
+            return
+        event = {"type": "transcript", "role": role, "text": text,
+                 "final": True, "kind": kind,
+                 "ts": int(time.time() * 1000)}
+        try:
+            cb(event)
+        except Exception as e:
+            log.warning(f"[{self.bot_name}] transcript report failed: {e}")
 
     def _opening_line(self) -> str | None:
         return opening_line(self.card)
@@ -840,5 +931,6 @@ class VoicePipeline:
         except Exception as e:
             log.warning(f"[{self.bot_name}] greeting TTS failed: {e}")
             return
+        self._emit_transcript("assistant", msg, kind="greeting")
         self.outbound.put_pcm(pcm48)
         log.info(f"[{self.bot_name}] greets: {msg}")

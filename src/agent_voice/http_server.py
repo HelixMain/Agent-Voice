@@ -38,6 +38,51 @@ def _get_agent():
     return _agent_instance
 
 
+# Public CARD projection: only owner-confirmed public fields ever leave this
+# endpoint. Private/internal layers, provenance internals, secrets, and any
+# unknown extra keys are dropped by allowlist rather than by denylist.
+_PUBLIC_IDENTITY_KEYS = (
+    "name", "tagline", "elevator_pitch", "elevatorPitch", "email",
+    "website", "phone", "sms", "address", "hours", "description",
+    "logo", "brand", "domain", "social",
+)
+_PUBLIC_OFFERING_KEYS = (
+    "name", "price", "price_hint", "priceHint", "description",
+    "currency", "billing", "features", "details",
+)
+_PUBLIC_TOP_LEVEL = (
+    "format", "id", "version", "status", "identity", "offerings",
+    "policies", "knowledge", "handoff", "visual",
+)
+
+
+def public_card(card: dict | None) -> dict:
+    """Return the public projection of a CARD; unknown/private keys dropped."""
+    if not isinstance(card, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _PUBLIC_TOP_LEVEL:
+        if key not in card:
+            continue
+        value = card[key]
+        if key == "identity" and isinstance(value, dict):
+            out[key] = {k: value[k] for k in _PUBLIC_IDENTITY_KEYS
+                        if k in value}
+        elif key == "offerings" and isinstance(value, list):
+            out[key] = [
+                {k: o[k] for k in _PUBLIC_OFFERING_KEYS if k in o}
+                for o in value if isinstance(o, dict)
+            ]
+        elif key in ("policies", "knowledge") and isinstance(value, list):
+            out[key] = [dict(x) if isinstance(x, dict) else x for x in value]
+        elif key in ("handoff", "visual") and isinstance(value, dict):
+            out[key] = dict(value)
+        elif key not in ("identity", "offerings", "policies", "knowledge",
+                         "handoff", "visual"):
+            out[key] = value
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Pydantic models at module level so FastAPI resolves them correctly
 # ---------------------------------------------------------------------------
@@ -80,6 +125,10 @@ try:
     def health():
         card_id = (_card or {}).get("id") or (_card or {}).get("organizationId")
         return {"status": "ok", "card_id": card_id, "backend": _agent_backend}
+
+    @_app.get("/public-card")
+    def public_card_route():
+        return public_card(_card)
 
     @_app.get("/prompt")
     def prompt():
