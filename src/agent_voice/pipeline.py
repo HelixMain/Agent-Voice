@@ -250,7 +250,7 @@ def decode_to_pcm48(data: bytes) -> bytes:
 # gate the pipeline transcribes every 3 s chunk forever: Whisper hallucinates on
 # silence ("You"), the agent replies to nothing, and the CPU stays pinned so the
 # RTP sender starves (choppy/cutting audio).
-SILENCE_RMS = float(os.environ.get("AGENT_VOICE_SILENCE_RMS", "300"))
+SILENCE_RMS = float(os.environ.get("AGENT_VOICE_SILENCE_RMS", "240"))
 
 # Barge-in: the caller talking over the agent STOPS the agent. Measured symptom
 # that forced this — a real call (2026-10-13 20:16) where the caller spoke during
@@ -310,8 +310,9 @@ class EnergySegmenter:
       * an utterance is only emitted after trailing silence, so it is complete.
     """
 
-    def __init__(self, end_silence=None, barge_after=0.15, min_speech=0.3,
-                 max_seconds=8.0, preroll=0.2, silence_rms=SILENCE_RMS):
+    def __init__(self, end_silence=None, barge_after=0.3, min_speech=0.5,
+                 max_seconds=8.0, preroll=0.2, silence_rms=SILENCE_RMS,
+                 barge_rms=None):
         if end_silence is None:
             try:
                 end_silence = float(os.environ.get("AGENT_VOICE_END_SILENCE", "0.5"))
@@ -324,20 +325,46 @@ class EnergySegmenter:
         self.max_bytes = int(IN_RATE * 2 * max_seconds)
         self.preroll_bytes = int(IN_RATE * 2 * preroll)
         self.silence_rms = silence_rms
+        # Adaptive speech gate: starts at the quiet-room floor (240 RMS, so
+        # normal/quiet phone speech is heard) and rises to ~2x any steady
+        # background noise floor (capped at 900) so fans/road noise do not
+        # trigger utterances or barge-in. Barge-in additionally requires
+        # louder sustained speech than an ordinary utterance.
+        self._noise_floor = 0.0
+        self.barge_rms = float(barge_rms) if barge_rms is not None else None
         self._buf = bytearray()
         self._speech_bytes = 0      # speech inside the CURRENT buffer
         self._speech_run = 0.0      # speech since the last silence, for barge-in
+        self._barge_run = 0.0       # sustained loud speech for barge-in
         self._silence = 0.0
         self._first_speech = None   # offset of the first speech frame in _buf
         self._barge_sent = False
+        self._barge_pending = False
+        self.barge_ended = False    # barge paused speech, then faded with no utterance
 
-    def _reset_run(self):
+    def threshold(self) -> float:
+        """Current speech RMS gate, adapted to observed background noise."""
+        return max(self.silence_rms, min(1500.0, self._noise_floor * 2.0))
+
+    def _barge_threshold(self) -> float:
+        if self.barge_rms is not None:
+            return self.barge_rms
+        return max(900.0, self.threshold() * 1.5)
+
+    def _reset_run(self, emitted=False):
+        # A barge that ends without producing an utterance (a sustained noise
+        # like a fan or a shout that STT rejects) must release speech paused
+        # for barge-in; otherwise the agent stays silent forever.
+        if self._barge_pending and not emitted:
+            self.barge_ended = True
         self._buf.clear()
         self._speech_bytes = 0
         self._speech_run = 0.0
+        self._barge_run = 0.0
         self._silence = 0.0
         self._first_speech = None
         self._barge_sent = False
+        self._barge_pending = False
 
     def _take(self):
         """Slice the utterance, dropping the SILENCE BEFORE the caller spoke.
@@ -364,7 +391,15 @@ class EnergySegmenter:
         frame_start = len(self._buf)
         self._buf += pcm16k
         level = rms16(pcm16k)
-        if level >= self.silence_rms:
+        thr = self.threshold()
+        if level < thr:
+            # Background/noise frame: track its level so a sustained noisy
+            # room raises the gate instead of being mistaken for speech.
+            self._noise_floor = (
+                level if self._noise_floor <= 0.0
+                else self._noise_floor * 0.8 + level * 0.2)
+            thr = self.threshold()
+        if level >= thr:
             if self._first_speech is None:
                 self._first_speech = frame_start
             self._speech_bytes += len(pcm16k)
@@ -375,10 +410,16 @@ class EnergySegmenter:
             self._silence += secs
             self._barge_sent = False        # re-arm: next speech run signals again
 
+        if level >= self._barge_threshold():
+            self._barge_run += secs
+        else:
+            self._barge_run = 0.0
+
         barge_in = False
-        if not self._barge_sent and self._speech_run >= self.barge_after:
+        if not self._barge_sent and self._barge_run >= self.barge_after:
             barge_in = True
             self._barge_sent = True
+            self._barge_pending = True
 
         # An utterance must carry real speech — emitting because a buffer merely got
         # long (all silence) or because a 0.2 s blip tripped the gate is how "heard:
@@ -388,14 +429,14 @@ class EnergySegmenter:
         if len(self._buf) >= self.max_bytes:
             if enough_speech:
                 done.append(self._take())
-            self._reset_run()               # cap hit (or discard a long non-speech buffer)
+            self._reset_run(emitted=bool(done))  # cap hit (or discard a long non-speech buffer)
         elif self._silence >= self.end_silence:
             if enough_speech:
                 done.append(self._take())
             # Always clear the idle buffer: otherwise 8 s of silence builds up
             # and the max-length cap can reset right on top of the first word of
             # the next question (observed live as "Plans do you offer?").
-            self._reset_run()
+            self._reset_run(emitted=bool(done))
         return done, barge_in
 
     def flush(self):
@@ -403,7 +444,7 @@ class EnergySegmenter:
         out = []
         if self._speech_bytes >= self.min_speech_bytes:
             out.append(self._take())
-        self._reset_run()
+        self._reset_run(emitted=bool(out))
         return out
 
 
@@ -432,6 +473,18 @@ class QueueAudioTrack(AudioStreamTrack):
     def queued_seconds(self) -> float:
         return len(self._buf) / 2 / OUT_RATE
 
+    def pause_with_pcm(self) -> bytes:
+        """Pause playback: snapshot the unplayed PCM and bump the epoch.
+
+        Used by barge-in so a noise-triggered pause can resume from the exact
+        sample instead of restarting the answer, while the caller's real turn
+        still stops the audio immediately.
+        """
+        remaining = bytes(self._buf)
+        self._buf.clear()
+        self.epoch += 1
+        return remaining
+
     def clear(self) -> float:
         """Drop queued-but-unplayed audio; return the seconds discarded.
 
@@ -440,10 +493,8 @@ class QueueAudioTrack(AudioStreamTrack):
         keeps pacing and emits silence once the buffer is empty, so the RTP stream
         stays alive and continuous rather than stalling.
         """
-        dropped = self.queued_seconds()
-        self._buf.clear()
-        self.epoch += 1
-        return dropped
+        remaining = self.pause_with_pcm()
+        return len(remaining) / 2 / OUT_RATE
 
     async def recv(self):
         # Pace to real time. aiortc's base AudioStreamTrack does this; a custom
@@ -832,6 +883,31 @@ class VoicePipeline:
             self.tts = Synthesizer(tts_voice)
         self._lock = asyncio.Lock()
         self._resampler = make_resampler()
+        # Interrupted speech, kept from the exact sample so a noise-triggered
+        # pause (or a real caller turn followed by continuation) never loses
+        # the answer or starts it over from the beginning.
+        self._interrupted_pcm = b""
+        self._interrupted_kind = ""
+        self._speaking_kind = ""
+
+    def on_barge_in(self) -> float:
+        """Pause current speech on sustained caller speech; keep the tail."""
+        remaining = self.outbound.pause_with_pcm()
+        if remaining:
+            self._interrupted_pcm = remaining + self._interrupted_pcm
+            self._interrupted_kind = self._speaking_kind or "reply"
+        return len(remaining) / 2 / OUT_RATE
+
+    def resume_interrupted(self) -> bool:
+        """Continue the paused answer from its exact sample (no restart)."""
+        pcm = self._interrupted_pcm
+        if not pcm:
+            return False
+        self._interrupted_pcm = b""
+        self.outbound.put_pcm(pcm)
+        log.info(f"[{self.bot_name}] resumed interrupted speech "
+                 f"({len(pcm) / 2 / OUT_RATE:.1f}s from pause point)")
+        return True
 
     def resample_inbound(self, frame) -> list:
         return self._resampler.resample(frame)
@@ -855,9 +931,12 @@ class VoicePipeline:
             # caller's first words landed inside it and vanished. The caller's turn
             # is the one that matters — silence the agent and answer them.
             if BARGE_IN and self.outbound.queued_seconds() > 0:
-                dropped = self.outbound.clear()
+                if hasattr(self, "on_barge_in"):
+                    dropped = self.on_barge_in()
+                else:
+                    dropped = self.outbound.clear()
                 log.info(f"[{self.bot_name}] barge-in: caller spoke over the agent "
-                         f"— stopped {dropped:.1f}s of speech")
+                         f"— paused {dropped:.1f}s of speech")
             loop = asyncio.get_running_loop()
             t_turn = time.perf_counter()
             try:
@@ -867,8 +946,11 @@ class VoicePipeline:
                 stt_ms = (time.perf_counter() - t_stt) * 1000
             except Exception as e:
                 log.warning(f"[{self.bot_name}] STT failed: {e}")
+                self.resume_interrupted()
                 return
             if not text:
+                if not self.resume_interrupted():
+                    log.info(f"[{self.bot_name}] empty/noise utterance ignored")
                 return
             log.info(f"[{self.bot_name}] heard: {text} (rms={level:.0f}, stt_ms={stt_ms:.0f})")
             self._emit_transcript("user", text, kind="utterance")
@@ -878,9 +960,19 @@ class VoicePipeline:
                 llm_ms = (time.perf_counter() - t_llm) * 1000
             except Exception as e:
                 log.warning(f"[{self.bot_name}] agent failed: {e}")
+                self.resume_interrupted()
                 return
             if not reply:
+                self.resume_interrupted()
                 return
+            # A real caller turn replaces the old answer; if it was a non-greeting
+            # answer cut off mid-way, continue its remainder after replying so
+            # the caller does not lose their place. A greeting tail is dropped
+            # after the caller has already started talking.
+            resume_pcm = self._interrupted_pcm
+            resume_kind = self._interrupted_kind
+            self._interrupted_pcm = b""
+            self._interrupted_kind = ""
             log.info(f"[{self.bot_name}] says: {reply} (llm_ms={llm_ms:.0f})")
             self._remember_turn(text, reply)
             self._emit_transcript("assistant", reply, kind="reply")
@@ -890,6 +982,8 @@ class VoicePipeline:
             except Exception:
                 chunks = [reply]
             tts_ttfa_ms = None
+            self._speaking_kind = "reply"
+            base_epoch = self.outbound.epoch
             t_tts = time.perf_counter()
 
             def _queue_pcm(pcm48: bytes) -> None:
@@ -900,6 +994,12 @@ class VoicePipeline:
                 # byte corrupts every following sample as static.
                 pcm48 = pcm48[: len(pcm48) & ~1]
                 if not pcm48:
+                    return
+                if self.outbound.epoch != base_epoch:
+                    # Barge-in happened while this chunk was being synthesized:
+                    # it belongs after the paused snapshot, not on top of the
+                    # caller's new turn.
+                    self._interrupted_pcm += pcm48
                     return
                 if tts_ttfa_ms is None:
                     tts_ttfa_ms = (time.perf_counter() - t_tts) * 1000
@@ -937,6 +1037,18 @@ class VoicePipeline:
                         log.warning(
                             f"[{self.bot_name}] TTS failed (chunk {idx+2}/{len(chunks)}): {e}")
                         break
+            # Continue an interrupted non-greeting answer from its pause point.
+            if resume_pcm:
+                if resume_kind == "greeting":
+                    log.info(f"[{self.bot_name}] greeting tail dropped after "
+                             f"caller started talking")
+                elif self.outbound.epoch == base_epoch:
+                    self.outbound.put_pcm(resume_pcm)
+                    log.info(f"[{self.bot_name}] continued interrupted answer "
+                             f"({len(resume_pcm) / 2 / OUT_RATE:.1f}s from pause point)")
+                else:
+                    # The new reply was interrupted too; keep both tails.
+                    self._interrupted_pcm += resume_pcm
             total_ms = (time.perf_counter() - t_turn) * 1000
             used_tts = (getattr(self.tts, "last_used", None)
                         or getattr(self.tts, "name", type(self.tts).__name__))
@@ -991,5 +1103,6 @@ class VoicePipeline:
             log.warning(f"[{self.bot_name}] greeting TTS failed: {e}")
             return
         self._emit_transcript("assistant", msg, kind="greeting")
+        self._speaking_kind = "greeting"
         self.outbound.put_pcm(pcm48)
         log.info(f"[{self.bot_name}] greets: {msg}")

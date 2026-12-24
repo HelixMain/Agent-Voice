@@ -194,7 +194,10 @@ async def test_resume_same_session_keeps_context_and_skips_greeting(monkeypatch)
     pipeline = record.pipeline
     assert pipeline is not None
 
-    # Talk on the call, then lose the peer.
+    # Greet on the initial connection once, and keep turns on the call.
+    await ep._on_pc_state(CALL_1, "connected")
+    await asyncio.sleep(0.05)
+    assert len(greeted) == 1, greeted
     record.record_turn("do you deliver on Sunday?", "No, Monday to Saturday.")
     record.record_turn("and the price?", "The card says 40 zl.")
     pipeline._remember_turn("is parking free?", "Yes, behind the shop.")
@@ -220,9 +223,6 @@ async def test_resume_same_session_keeps_context_and_skips_greeting(monkeypatch)
         assert CALL_2 in ep.peer_connections
 
         # Greeting is once per SESSION: the resumed call must not greet again.
-        await ep._on_pc_state(CALL_1, "connected")
-        await asyncio.sleep(0.1)
-        assert len(greeted) == 1, greeted
         await ep._on_pc_state(CALL_2, "connected")
         await asyncio.sleep(0.1)
         assert len(greeted) == 1, "resumed session greeted a second time"
@@ -343,3 +343,48 @@ async def test_caller_hangup_ends_session_without_grace(monkeypatch):
     assert sid not in ep.session_records
     assert CALL_1 not in ep.peer_connections
     await caller_pc.close()
+
+
+async def test_resume_active_session_retires_old_peer_and_skips_greeting(monkeypatch):
+    """Browser can reconnect while the endpoint still thinks the old peer is up
+    (kerberos/ICE flap): same session must continue, not start fresh/greet."""
+    monkeypatch.setenv(ep_mod.SESSION_GRACE_ENV, "60")
+    callee = Identity(secrets.token_bytes(32))
+    caller = Identity(secrets.token_bytes(32))
+    greeted = []
+
+    async def counting_greet(self, text=None):
+        greeted.append(text)
+        return None
+
+    monkeypatch.setattr(pipe_mod.VoicePipeline, "greet", counting_greet)
+    ep, published = _endpoint(callee)
+    caller_pc, sdp = await _offer_sdp()
+    try:
+        await ep._handle_event(build_offer(caller, _pub(callee), sdp, CALL_1))
+        sid = _session_id_from_answer(published, caller, CALL_1)
+        record = ep.session_records[sid]
+        record.record_turn("what are your hours?", "Daily 9 to 5.")
+        pipeline = record.pipeline
+        assert CALL_1 in ep.peer_connections
+
+        caller_pc2, sdp2 = await _offer_sdp()
+        try:
+            # No _force_drop: the old peer is still in the endpoint table.
+            await ep._handle_event(_resume_offer(caller, callee, sdp2, CALL_2, sid))
+            assert _session_id_from_answer(published, caller, CALL_2) == sid
+            assert list(ep.session_records) == [sid]
+            assert CALL_1 not in ep.peer_connections
+            assert CALL_2 in ep.peer_connections
+            resumed = ep.session_records[sid]
+            assert resumed.call_id == CALL_2
+            assert resumed.pipeline is pipeline
+            assert resumed.turns == [("what are your hours?", "Daily 9 to 5.")]
+            await ep._on_pc_state(CALL_2, "connected")
+            await asyncio.sleep(0.1)
+            assert len(greeted) == 1, "active-session resume replayed greeting"
+        finally:
+            await caller_pc2.close()
+    finally:
+        await ep._close_call(CALL_2 if CALL_2 in ep.peer_connections else CALL_1, reason="test")
+        await caller_pc.close()

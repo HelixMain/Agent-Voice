@@ -1038,6 +1038,23 @@ class VoiceEndpoint:
         answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
         _t_sld = time.perf_counter()
+        def _audio_codecs(sdp: str) -> list[str]:
+            lines = (sdp or "").splitlines()
+            in_audio = False
+            out = []
+            for line in lines:
+                if line.startswith("m="):
+                    in_audio = line.startswith("m=audio")
+                    if in_audio:
+                        out.append(line.split()[0] + " " + line.split()[-1])
+                elif in_audio and (line.startswith("a=rtpmap:")
+                                   or line in ("a=sendrecv", "a=sendonly",
+                                               "a=recvonly", "a=inactive")):
+                    out.append(line[2:])
+            return out
+        log.info("negotiated answer audio: %s | offer audio: %s",
+                 ",".join(_audio_codecs(pc.localDescription.sdp)),
+                 ",".join(_audio_codecs(sig.sdp)))
         # Greeting is queued by _on_pc_state once media is actually up.
         record.greet = _greet_once
         session.answer(pc.localDescription.sdp)  # advance the call state machine
@@ -1091,7 +1108,7 @@ class VoiceEndpoint:
         if sid is None:
             return False
         record = self.session_records.get(sid)
-        if record is None or record.finished or not record.in_grace:
+        if record is None or record.finished:
             return False
         if not record.invite_admitted:
             return False
@@ -1130,13 +1147,22 @@ class VoiceEndpoint:
                                f"session {sid} belongs to {record.caller_hex[:12]}...")
             return _REFUSED
         if not record.in_grace:
-            log.warning("resume for session %s but it is not in a grace window; "
-                        "starting a new one", sid)
-            return None
+            # The browser can see a dead/ICE-disconnected peer and reconnect
+            # before the endpoint's own ICE watchdog reports failure (or while
+            # the old peer is still technically alive). Same verified caller
+            # asking for the same session is a handoff, not a new call: keep
+            # the session and conversation, retire the old peer, no greeting.
+            log.info("session %s resumed while previous peer still active "
+                     "(old call %s...)", sid,
+                     (record.call_id or "")[:8])
         if record.expiry_task is not None:
             record.expiry_task.cancel()
             record.expiry_task = None
         record.grace_deadline = None
+        old_call = record.call_id
+        if old_call and old_call != sig.call_id:
+            self._call_session.pop(old_call, None)
+            await self._teardown_pc(old_call)
         record.last_seen = time.time()
         return record
 
@@ -1248,23 +1274,73 @@ class VoiceEndpoint:
         speech while the agent is talking, and the utterance is emitted separately on
         silence.
         """
-        from .pipeline import EnergySegmenter, frame_pcm
+        from .pipeline import EnergySegmenter, frame_pcm, rms16
 
         seg = EnergySegmenter()
+        frames_n = 0
+        speech_frames = 0
+        utter_n = 0
+        rms_sum = 0.0
+        rms_max = 0.0
+        last_log = 0.0
+
+        def _log_inbound(force=False):
+            nonlocal last_log
+            now = time.time()
+            if not force and now - last_log < 2.0:
+                return
+            if frames_n == 0:
+                return
+            last_log = now
+            log.info("inbound audio: frames=%d speech_frames=%d utterances=%d "
+                     "rms_avg=%.0f rms_max=%.0f gate=%.0f noise_floor=%.0f",
+                     frames_n, speech_frames, utter_n,
+                     rms_sum / frames_n, rms_max, seg.threshold(),
+                     seg._noise_floor)
+
         try:
             while True:
                 frame = await track.recv()
                 for out in pipeline.resample_inbound(frame):
-                    utterances, barge = seg.feed(frame_pcm(out))
+                    pcm16 = frame_pcm(out)
+                    level = rms16(pcm16)
+                    frames_n += 1
+                    rms_sum += level
+                    if level > rms_max:
+                        rms_max = level
+                    if level >= seg.threshold():
+                        speech_frames += 1
+                    if frames_n == 1:
+                        log.info("inbound audio first frame: %d bytes rms=%.0f "
+                                 "gate=%.0f", len(pcm16), level, seg.threshold())
+                    utterances, barge = seg.feed(pcm16)
+                    utter_n += len(utterances)
+                    _log_inbound()
                     if barge and pipeline.outbound.queued_seconds() > 0:
-                        dropped = pipeline.outbound.clear()
-                        log.info(f"barge-in: caller spoke over the agent — "
-                                 f"stopped {dropped:.1f}s of speech")
-                    for utter in utterances:
-                        asyncio.ensure_future(pipeline.handle_utterance(utter))
+                        if hasattr(pipeline, "on_barge_in"):
+                            dropped = pipeline.on_barge_in()
+                        else:
+                            dropped = pipeline.outbound.clear()
+                        log.info(f"barge-in: sustained caller speech over the "
+                                 f"agent — paused {dropped:.1f}s of speech "
+                                 f"(will resume if this was noise)")
+                    if utterances:
+                        for utter in utterances:
+                            asyncio.ensure_future(pipeline.handle_utterance(utter))
+                    elif seg.barge_ended:
+                        # Sustained noise tripped barge-in, then faded without a
+                        # real utterance. Resume the paused answer at its exact
+                        # sample instead of leaving the agent silent.
+                        seg.barge_ended = False
+                        if hasattr(pipeline, "resume_interrupted"):
+                            if pipeline.resume_interrupted():
+                                log.info("barge noise ended with no utterance — "
+                                         "resumed interrupted speech")
         except Exception as e:
             for utter in seg.flush():
+                utter_n += 1
                 asyncio.ensure_future(pipeline.handle_utterance(utter))
+            _log_inbound(force=True)
             log.info(f"audio track ended ({e})")
 
     async def _add_ice(self, sig) -> None:

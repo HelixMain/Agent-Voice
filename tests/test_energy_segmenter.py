@@ -138,3 +138,54 @@ def test_idle_silence_is_cleared_between_utterances():
     assert len(utts) == 1
     secs = len(utts[0]) / 2 / IN_RATE
     assert 0.9 <= secs <= 1.9, f"idle silence leaked into utterance ({secs:.1f}s)"
+
+
+def test_low_level_noise_below_raised_gate_is_ignored():
+    """Raised gate: background noise (~212 rms) must not reach STT or barge in."""
+    seg = EnergySegmenter()
+    utts, barbs = run(seg, pcm(2.0, 300) + pcm(1.0, QUIET))
+    assert utts == [], "low-level noise was emitted as an utterance"
+    assert barbs == 0, "low-level noise triggered barge-in"
+
+
+def test_short_loud_blip_does_not_barge():
+    seg = EnergySegmenter()
+    _, barbs = run(seg, pcm(0.25, SPEECH))
+    assert barbs == 0, "a 0.25 s blip must not interrupt the agent"
+
+
+def test_barge_in_requires_sustained_loud_speech():
+    seg = EnergySegmenter()
+    at = None
+    t = 0.0
+    for f in frames(pcm(1.0, SPEECH)):
+        _, barge = seg.feed(f)
+        t += FRAME_MS / 1000
+        if barge and at is None:
+            at = t
+    assert at is not None and 0.3 <= at <= 0.4, f"sustained barge-in at {at}"
+
+
+def test_barge_noise_that_fades_without_utterance_signals_barge_ended():
+    """Loud noise can trip barge-in but be too short for STT; flag resume."""
+    seg = EnergySegmenter()
+    for f in frames(pcm(0.32, SPEECH)):
+        _, barge = seg.feed(f)
+    assert seg.barge_ended is False, "must not release while the noise is ongoing"
+    utts = []
+    for f in frames(pcm(0.8, QUIET)):
+        got, _ = seg.feed(f)
+        utts += got
+    assert utts == []
+    assert seg.barge_ended is True, "noise-triggered pause must signal resume"
+    seg.barge_ended = False
+
+
+def test_real_barge_with_full_utterance_does_not_signal_noise_resume():
+    seg = EnergySegmenter()
+    all_utts = []
+    for f in frames(pcm(1.0, SPEECH) + pcm(0.8, QUIET)):
+        got, _ = seg.feed(f)
+        all_utts += got
+    assert len(all_utts) == 1
+    assert seg.barge_ended is False
