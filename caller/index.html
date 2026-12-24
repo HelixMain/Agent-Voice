@@ -45,7 +45,8 @@ window.__callerModuleStarted = true;
 const params = new URLSearchParams(location.search);
 const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
 const agentNpub = params.get('npub');
-const relayUrls = (params.get('relay') || 'wss://relay.primal.net').split(',')
+// Default cascade must match the endpoint DEFAULT_RELAY in src/agent_voice/__main__.py.
+const relayUrls = (params.get('relay') || 'wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io').split(',')
   .map(r => r.trim()).filter(Boolean);
 const bizName = params.get('name') || 'AI Front Desk';
 document.getElementById('bizName').textContent = bizName;

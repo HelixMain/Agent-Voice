@@ -14,7 +14,7 @@ Usage:
     AGENT_VOICE_PYTHON=/path/to/venv/bin/python \\
     PLAYWRIGHT_BROWSERS_PATH=/path/to/browsers \\
     python tools/caller_page_matrix.py [--engines chromium,firefox,webkit] \\
-        [--relay wss://relay.primal.net] [--mic-file /path/to/spoken.wav] \\
+        [--relay wss://nos.lol] [--mic-file /path/to/spoken.wav] \\
         [--json-out result.json]
 
 The endpoint runs with the documented local path (backend=echo, card
@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-DEFAULT_RELAY = "wss://relay.primal.net"
+DEFAULT_RELAY = "wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io"
 PORT = 18765
 
 FIREFOX_PREFS = {

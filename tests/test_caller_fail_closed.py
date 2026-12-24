@@ -76,10 +76,11 @@ def test_module_refuses_startup_without_or_with_bad_card(tmp_path):
 
 def test_shipped_caller_page_contract():
     html = PAGE.read_text()
-    # Same default relay as the endpoint, no dead host/default left behind.
+    # Same default relay cascade as the endpoint, no dead host left behind.
     assert f"params.get('relay') || '{DEFAULT_RELAY}'" in html
     assert "omokoda" not in html
-    assert "relay.damus.io" not in html
+    # damus.io is an intentional third fallback in the default cascade now.
+    assert "relay.damus.io" in html
     # Required npub validation + explicit missing/invalid/no-answer refusals.
     assert "Missing ?npub= in URL" in html
     assert "Invalid ?npub= in URL" in html

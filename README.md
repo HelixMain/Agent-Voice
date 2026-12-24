@@ -14,7 +14,7 @@ configuration, and known limits.
    Missing or malformed `?npub=` refuses immediately; an unknown valid
    npub rings for 20 seconds and then fails closed with a clear status.
 2. A WebRTC offer is sent as an encrypted, gift-wrapped Nostr event
-   via the configured relays (default `wss://relay.primal.net`).
+   via the configured relays (default `wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io`).
 3. `agent_voice.endpoint` answers, completes the aiortc handshake, and
    streams audio peer-to-peer (audio never touches a relay).
 4. `agent_voice.pipeline` segments speech, transcribes it (moonshine

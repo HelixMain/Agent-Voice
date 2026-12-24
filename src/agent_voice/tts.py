@@ -27,7 +27,7 @@ from .pronunciation import normalize
 log = logging.getLogger(__name__)
 
 _SENT_BOUNDARY = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])")
-DEFAULT_CARTESIA_VOICE_ID = "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4"  # Skylar (US customer care)
+DEFAULT_CARTESIA_VOICE_ID = "18f8d87b-0da9-4efa-b504-4580e303f7db"  # Colby — Lively Guy (owner-verified natural voice)
 DEFAULT_CARTESIA_MODEL = "sonic-2"
 
 
@@ -221,7 +221,7 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
     AGENT_VOICE_PIPER_VOICE  path to a .onnx voice (default below)
     AGENT_VOICE_TTS_VOICE    edge-tts voice name (fallback)
     CARTESIA_API_KEY         enables Cartesia neural voice first (when auto|cartesia)
-    CARTESIA_VOICE_ID        Cartesia voice UUID (default: Skylar)
+    CARTESIA_VOICE_ID        Cartesia voice UUID (default: Colby)
     CARTESIA_MODEL           Cartesia model id (default: sonic-2)
     """
     prefer = (prefer if prefer is not None

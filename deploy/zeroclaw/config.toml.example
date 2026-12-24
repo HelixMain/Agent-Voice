@@ -42,7 +42,7 @@ risk_profile = "default"
 [channels.nostr.helix]
 enabled = true
 private_key = "${HELIX_NOSTR_SK_HEX}"   # hex 32-byte secp256k1 secret key
-relays = ["wss://relay.primal.net"]
+relays = ["wss://nos.lol", "wss://relay.primal.net", "wss://relay.damus.io"]
 
 [peer_groups.helix_trusted]
 channel = "nostr.helix"

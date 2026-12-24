@@ -34,9 +34,9 @@ are the smallest shapes proposed for tranche 2.
   real trickle or keep SDP-carried candidates. Also aiortc-specific:
   `addTrack` before `setRemoteDescription` only works when the offer
   carries `m=video` (endpoint.py:401 comment, unit-tested crash).
-- **Hardcoded relays/defaults**: `DEFAULT_RELAY=wss://relay.primal.net`
+- **Hardcoded relays/defaults**: `DEFAULT_RELAY=wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io`
   (`__main__.py:37`, env-overridable), browser caller default
-  `wss://relay.primal.net` (`caller/index.html`, `?relay=`-overridable),
+  `wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io` (`caller/index.html`, `?relay=`-overridable),
   `DEFAULT_ICE_SERVERS=[stun:stun.l.google.com:19302]` (`endpoint.py`,
   env-overridable), host-local TURN creds at
   `http://127.0.0.1:8788/turn-creds` (`endpoint.py`, always tried first).

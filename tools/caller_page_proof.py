@@ -35,7 +35,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-DEFAULT_RELAY = "wss://relay.primal.net"
+DEFAULT_RELAY = "wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io"
 DEFAULT_CARD = "tests/fixtures/card-0.2-santino.md"
 
 TAP_JS = """() => {

@@ -71,7 +71,7 @@ owns the media endpoint, the pipeline, and the caller page.
 `caller/index.html` is the whole browser door: a QR code (generated
 outside this repo; no QR generator is shipped here) points at the page
 URL with `?npub=<agent npub>` (required), optional `?relay=` (comma-separated,
-default `wss://relay.primal.net`, matching the endpoint `DEFAULT_RELAY`) and
+default `wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io`, matching the endpoint `DEFAULT_RELAY`) and
 `?name=`. Missing `?npub=` or a malformed/non-npub value disables the Call
 button immediately with `Missing ?npub= in URL` / `Invalid ?npub= in URL`.
 A valid unknown npub rings for 20 seconds, then fails closed with
@@ -164,7 +164,7 @@ OpenBot integration contract (env names, health, caller params, legacy phase-out
 ## Configuration (environment)
 
 Core: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`, `AGENT_VOICE_RELAYS`
-(default `wss://relay.primal.net`), `AGENT_VOICE_ICE_SERVERS`
+(default `wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io`), `AGENT_VOICE_ICE_SERVERS`
 (comma-separated ICE URLs; default `stun:stun.l.google.com:19302`; the
 host-local TURN-creds server at 127.0.0.1:8788, when present, is
 prepended), `AGENT_VOICE_CARD` (required), `AGENT_VOICE_BACKEND`
@@ -195,7 +195,7 @@ With dependencies installed and `PYTHONPATH=src`:
 ## Known limits
 
 - Live relay reachability depends on the configured relays; the
-  default is public `wss://relay.primal.net`, not a HelixMain host or
+  default is public `wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io`, not a HelixMain host or
   an uptime guarantee. The TURN example/config under `turn/` keeps a
   deployment-specific `omokoda.duckdns.org` default and is not used
   unless its creds service is run.

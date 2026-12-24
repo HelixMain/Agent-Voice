@@ -27,7 +27,7 @@ and are never recorded here or in this repo.
 ## Transport (Nostr signalling)
 
 - `AGENT_VOICE_RELAYS` — comma-separated signalling relay URLs
-  (default `wss://relay.primal.net`, matching the shipped caller page)
+  (default `wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io`, matching the shipped caller page)
 - `AGENT_VOICE_SESSION_GRACE_SECONDS` — how long a dropped peer's session
   is held for a reconnect (default `120`; `0` or any invalid value
   disables recovery, fail closed)
@@ -67,7 +67,7 @@ Session-management proposal for OpenBot: `docs/session-management-contract.md`.
 agent's npub; missing gives `Missing ?npub= in URL` and malformed/non-npub
 gives `Invalid ?npub= in URL`, both disabling the Call button),
 `?relay=` optional comma-separated relay list (default
-`wss://relay.primal.net`), `?name=` optional display name. A valid npub
+`wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io`), `?name=` optional display name. A valid npub
 that no endpoint answers fails closed after 20 s with
 `No answer — unknown or unreachable business (check ?npub= and relay)`
 and tears down the peer connection; a load without a CARD cannot start an

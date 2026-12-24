@@ -5,7 +5,8 @@ Config (env):
                          state file, or generated once and persisted there.
     AGENT_VOICE_STATE    state dir (default: ~/.agent-voice)
     AGENT_VOICE_RELAYS   comma-separated relay URLs
-                         (default: wss://relay.primal.net)
+                         (default: wss://nos.lol,wss://relay.primal.net,
+                         wss://relay.damus.io)
     AGENT_VOICE_CARD     path to card.json or CARD.md. CARD.md machine anchors
                          are read into the same acting-layer card used to ground
                          the voice prompt.
@@ -34,7 +35,10 @@ from pathlib import Path
 
 log = logging.getLogger("agent_voice")
 
-DEFAULT_RELAY = "wss://relay.primal.net"
+# Primary + fallback relays: nos.lol first (lowest measured signaling
+# latency), then primal and damus. Comma-joined because the default drops
+# into the same AGENT_VOICE_RELAYS .split(",") path.
+DEFAULT_RELAY = "wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io"
 
 
 def _http_bridge_decision(port_env: str) -> tuple[bool, str]:
