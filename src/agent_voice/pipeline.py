@@ -872,6 +872,30 @@ class VoicePipeline:
         self.agent = CardGroundedAgent(
             bot_name, agent_backend, card=card, system=agent_system,
             history=self.history)
+        # QR/WebRTC primary path: server-side Gemini Live (native audio). It is
+        # explicitly selected by AGENT_VOICE_QR_BACKEND=gemini_live; any start,
+        # transport, protocol or key failure falls through to the legacy
+        # STT -> CARD LLM -> Piper path below, never to silence or Cartesia.
+        self._live_cfg = None
+        self._live_session = None
+        self._live_state = "off"
+        self._live_start_lock = asyncio.Lock()
+        self._live_first_audio = None
+        self._live_failure_detail = ""
+        self._live_last_turn = None
+        self._live_last_timing = None
+        self._live_turn_count = 0
+        self._live_interrupted_count = 0
+        try:
+            from .gemini_live import live_config_from_env
+            self._live_cfg = live_config_from_env(
+                self.agent.system, self._opening_line())
+            if self._live_cfg is not None:
+                self._live_state = "idle"
+        except Exception as _live_err:
+            log.warning("gemini live config unavailable (%s); using Piper fallback",
+                        type(_live_err).__name__)
+        self.on_lead = None
         # Local sovereign TTS first (Piper/ONNX): edge-tts 403s from
         # blocked datacenter IPs. Falls back to the original Synthesizer
         # if the local chain cannot be built, so speech never regresses.
@@ -890,8 +914,202 @@ class VoicePipeline:
         self._interrupted_kind = ""
         self._speaking_kind = ""
 
+    def _live_active(self) -> bool:
+        sess = getattr(self, "_live_session", None)
+        return bool(sess is not None and getattr(sess, "active", False))
+
+    def _on_live_audio(self, pcm48: bytes) -> None:
+        if not pcm48:
+            return
+        self.outbound.put_pcm(pcm48)
+        event = getattr(self, "_live_first_audio", None)
+        if event is not None:
+            event.set()
+
+    def _on_live_interrupted(self) -> None:
+        """Gemini detected caller speech over the model: stop output at once."""
+        dropped = self.outbound.clear()
+        self._interrupted_pcm = b""
+        self._live_interrupted_count = getattr(self, "_live_interrupted_count", 0) + 1
+        log.info("[%s] gemini live barge-in: cleared %.1fs queued audio",
+                 self.bot_name, dropped)
+
+    def _on_live_error(self, reason: str) -> None:
+        self._live_failure_detail = str(reason or "")[:300]
+        log.warning("[%s] gemini live unavailable; next caller turn falls "
+                    "back to STT/LLM/Piper: %s",
+                    self.bot_name, self._live_failure_detail)
+        event = getattr(self, "_live_first_audio", None)
+        if event is not None:
+            event.set()
+
+    def _on_live_turn_complete(self, turn: dict) -> None:
+        self._live_last_turn = turn
+        self._live_last_timing = turn
+        self._live_turn_count = getattr(self, "_live_turn_count", 0) + 1
+        user = (turn.get("user_text") or "").strip()
+        assistant = (turn.get("assistant_text") or "").strip()
+        kind = "greeting" if turn.get("is_greeting") else (turn.get("kind") or "reply")
+        if user:
+            self._emit_transcript("user", user, kind="utterance")
+        if assistant:
+            self._emit_transcript("assistant", assistant, kind=kind)
+        if user and assistant:
+            self._remember_turn(user, assistant, kind=kind)
+        setup_ms = turn.get("setup_ms")
+        first_audio = turn.get("first_audio_ms")
+        turn_ms = turn.get("turn_ms")
+        log.info(
+            "[%s] gemini live turn timing: route=gemini_live setup_ms=%s "
+            "first_audio_ms=%s turn_ms=%s interrupted=%s tts=gemini_live chars=%d",
+            self.bot_name,
+            f"{setup_ms:.0f}" if setup_ms is not None else "-1",
+            f"{first_audio:.0f}" if first_audio is not None else "-1",
+            f"{turn_ms:.0f}" if turn_ms is not None else "-1",
+            "1" if turn.get("interrupted") else "0",
+            len(assistant))
+
+    async def _start_live(self) -> bool:
+        if self._live_active():
+            return True
+        if getattr(self, "_live_cfg", None) is None:
+            return False
+        if self._live_state == "failed":
+            return False
+        async with self._live_start_lock:
+            if self._live_active():
+                return True
+            if self._live_state == "failed":
+                return False
+            self._live_state = "starting"
+            if self._live_first_audio is None:
+                self._live_first_audio = asyncio.Event()
+            self._live_first_audio.clear()
+            try:
+                from .gemini_live import GeminiLiveSession
+                session = GeminiLiveSession(
+                    self._live_cfg,
+                    on_audio=self._on_live_audio,
+                    on_turn_complete=self._on_live_turn_complete,
+                    on_interrupted=self._on_live_interrupted,
+                    on_error=self._on_live_error,
+                )
+                await session.start()
+            except Exception as exc:
+                self._live_state = "failed"
+                detail = str(exc)
+                key = getattr(self._live_cfg, "_api_key", "")
+                if key:
+                    detail = detail.replace(key, "[redacted]")
+                self._live_failure_detail = detail[:300]
+                log.warning(
+                    "[%s] gemini live start failed; falling back to "
+                    "STT/LLM/Piper: %s", self.bot_name,
+                    self._live_failure_detail)
+                return False
+            self._live_session = session
+            self._live_state = "active"
+            self._live_failure_detail = ""
+            log.info("[%s] gemini live active: model=%s voice=%s",
+                     self.bot_name, self._live_cfg.model, self._live_cfg.voice)
+            return True
+
+    async def _greet_live(self, msg: str) -> bool:
+        if not await self._start_live():
+            return False
+        session = self._live_session
+        if session is None or not getattr(session, "active", False):
+            return False
+        if self._live_first_audio is None:
+            self._live_first_audio = asyncio.Event()
+        self._live_first_audio.clear()
+        try:
+            if not session.send_greeting(msg):
+                log.warning("[%s] gemini live refused greeting cue", self.bot_name)
+                return False
+        except Exception as exc:
+            key = getattr(self._live_cfg, "_api_key", "")
+            detail = str(exc).replace(key, "[redacted]") if key else str(exc)
+            self._live_failure_detail = detail[:300]
+            log.warning("[%s] gemini live greeting send failed: %s",
+                        self.bot_name, self._live_failure_detail)
+            return False
+        try:
+            timeout = max(1.0, float(os.environ.get(
+                "AGENT_VOICE_GEMINI_GREETING_TIMEOUT", "8.0")))
+        except (TypeError, ValueError):
+            timeout = 8.0
+        try:
+            await asyncio.wait_for(self._live_first_audio.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            self._live_failure_detail = f"greeting timeout after {timeout:.1f}s"
+            log.warning("[%s] gemini live greeting timed out; falling back "
+                        "to Piper: %s", self.bot_name, self._live_failure_detail)
+            try:
+                await session.close()
+            except Exception:
+                pass
+            self._live_state = "failed"
+            return False
+        if not getattr(session, "active", False):
+            log.warning("[%s] gemini live failed during greeting (%s); "
+                        "falling back to Piper", self.bot_name,
+                        self._live_failure_detail or getattr(session, "error", ""))
+            return False
+        self._speaking_kind = "greeting"
+        log.info("[%s] gemini live greeting started (first audio queued)",
+                 self.bot_name)
+        return True
+
+    async def _greet_local(self, msg: str) -> None:
+        """Speak via the local/fallback TTS chain (Piper-first in QR lane)."""
+        try:
+            pcm48 = _GREETING_PCM.get(msg)
+            if pcm48 is None:
+                pcm48 = await self.tts.synth(msg)
+                _GREETING_PCM[msg] = pcm48
+        except Exception as e:
+            log.warning(f"[{self.bot_name}] greeting TTS failed: {e}")
+            return
+        self._emit_transcript("assistant", msg, kind="greeting")
+        self._speaking_kind = "greeting"
+        self.outbound.put_pcm(pcm48)
+        log.info(f"[{self.bot_name}] greets: {msg}")
+
+    async def close(self) -> None:
+        """Release the active Gemini Live socket when the session ends."""
+        session = getattr(self, "_live_session", None)
+        if session is not None:
+            try:
+                await session.close()
+            except Exception as exc:
+                log.warning("[%s] gemini live close failed: %s",
+                            self.bot_name, type(exc).__name__)
+        self._live_session = None
+        if getattr(self, "_live_state", "") != "off":
+            self._live_state = "closed"
+
+    def feed_inbound_audio(self, pcm16k: bytes) -> None:
+        """Forward realtime inbound caller PCM to the active Gemini Live call.
+
+        The endpoint calls this for every 20 ms resampled frame. It is a no-op
+        when Gemini Live is not active, leaving the legacy EnergySegmenter path
+        unchanged.
+        """
+        session = getattr(self, "_live_session", None)
+        if session is not None and getattr(session, "active", False):
+            session.feed_audio(pcm16k)
+
     def on_barge_in(self) -> float:
         """Pause current speech on sustained caller speech; keep the tail."""
+        if self._live_active():
+            # Native-audio barge-in: old model audio is discarded, never
+            # resumed, because the server generates a fresh response turn.
+            dropped = self.outbound.clear()
+            self._interrupted_pcm = b""
+            log.info(f"[{self.bot_name}] barge-in (gemini live): caller spoke "
+                     f"over the agent — cleared {dropped:.1f}s of speech")
+            return dropped
         remaining = self.outbound.pause_with_pcm()
         if remaining:
             self._interrupted_pcm = remaining + self._interrupted_pcm
@@ -900,6 +1118,8 @@ class VoicePipeline:
 
     def resume_interrupted(self) -> bool:
         """Continue the paused answer from its exact sample (no restart)."""
+        if self._live_active():
+            return False
         pcm = self._interrupted_pcm
         if not pcm:
             return False
@@ -914,6 +1134,10 @@ class VoicePipeline:
 
     async def handle_utterance(self, pcm16k: bytes):
         async with self._lock:
+            if self._live_active():
+                # The live session already receives the raw audio stream and
+                # generates the spoken reply; do not double-answer via STT/TTS.
+                return
             if len(pcm16k) < IN_RATE * 2 * 0.5:
                 return
             level = rms16(pcm16k)
@@ -1059,7 +1283,7 @@ class VoicePipeline:
                 f"tts={used_tts}"
             )
 
-    def _remember_turn(self, user: str, assistant: str) -> None:
+    def _remember_turn(self, user: str, assistant: str, kind: str = "") -> None:
         """Keep a finished turn for the session (survives a reconnect)."""
         self.history.append((user, assistant))
         overflow = len(self.history) - self.HISTORY_LIMIT
@@ -1070,6 +1294,50 @@ class VoicePipeline:
                 self._on_turn(user, assistant)
             except Exception as e:  # reporting must never break a turn
                 log.warning(f"[{self.bot_name}] on_turn report failed: {e}")
+        try:
+            self._maybe_fire_lead_hook(user, assistant, kind=kind)
+        except Exception as e:  # lead capture must never break a turn
+            log.warning(f"[{self.bot_name}] lead hook check failed: {type(e).__name__}")
+
+    def set_lead_callback(self, callback) -> None:
+        """Register an in-process hook for detected leads (no PII logging)."""
+        self.on_lead = callback
+
+    def _maybe_fire_lead_hook(self, user: str, assistant: str,
+                              kind: str = "") -> None:
+        if kind == "greeting":
+            return
+        from .lead_hook import (build_lead_payload, deliver_lead_hook,
+                                detect_lead, hook_url_from_env)
+        reason = detect_lead(user, assistant)
+        if not reason:
+            return
+        card = getattr(self, "card", None)
+        card_id = card.get("id") if isinstance(card, dict) else None
+        payload = build_lead_payload(reason, user, assistant, card_id=card_id)
+        self._last_lead = payload
+        cb = getattr(self, "on_lead", None)
+        if cb is not None:
+            try:
+                cb(payload)
+            except Exception as e:
+                log.warning(f"[{self.bot_name}] lead callback failed: {type(e).__name__}")
+        url = hook_url_from_env()
+        if url:
+            try:
+                loop = asyncio.get_running_loop()
+                async def _deliver():
+                    status = await loop.run_in_executor(
+                        VOICE_EXECUTOR, deliver_lead_hook, url, payload)
+                    log.info("[%s] lead hook delivery: reason=%s status=%s",
+                             self.bot_name, reason, status)
+                loop.create_task(_deliver())
+            except RuntimeError:
+                status = deliver_lead_hook(url, payload)
+                log.info("[%s] lead hook delivery: reason=%s status=%s",
+                         self.bot_name, reason, status)
+        log.info("[%s] lead hook fired: reason=%s card_id=%s",
+                 self.bot_name, reason, card_id or "-")
 
     def set_transcript_callback(self, callback) -> None:
         """Point transcript events at the current call's data channel."""
@@ -1090,19 +1358,23 @@ class VoicePipeline:
     def _opening_line(self) -> str | None:
         return opening_line(self.card)
     async def greet(self, text: str | None = None) -> None:
-        """Speak on connect so the caller knows the agent is live."""
+        """Speak on connect so the caller knows the agent is live.
+
+        Primary QR path: Gemini Live speaks the CARD-derived opening line. If
+        it cannot start, fails, or times out before first audio, the existing
+        Tier-1 local Piper/TTS greeting is queued instead.
+        """
         msg = (text or _ENV_GREETING or self._opening_line() or GREETING).strip()
         if not msg:
             return
-        try:
-            pcm48 = _GREETING_PCM.get(msg)
-            if pcm48 is None:
-                pcm48 = await self.tts.synth(msg)
-                _GREETING_PCM[msg] = pcm48
-        except Exception as e:
-            log.warning(f"[{self.bot_name}] greeting TTS failed: {e}")
-            return
-        self._emit_transcript("assistant", msg, kind="greeting")
-        self._speaking_kind = "greeting"
-        self.outbound.put_pcm(pcm48)
-        log.info(f"[{self.bot_name}] greets: {msg}")
+        if getattr(self, "_live_cfg", None) is not None:
+            try:
+                if await self._greet_live(msg):
+                    return
+            except Exception as exc:
+                key = getattr(self._live_cfg, "_api_key", "")
+                detail = str(exc).replace(key, "[redacted]") if key else str(exc)
+                log.warning("[%s] gemini live greeting failed (%s); using Piper",
+                            self.bot_name, detail[:200])
+                self._live_state = "failed"
+        await self._greet_local(msg)

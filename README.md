@@ -17,9 +17,18 @@ configuration, and known limits.
    via the configured relays (default `wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io`).
 3. `agent_voice.endpoint` answers, completes the aiortc handshake, and
    streams audio peer-to-peer (audio never touches a relay).
-4. `agent_voice.pipeline` segments speech, transcribes it (moonshine
-   by default), answers from the loaded business card only, and speaks
-   the reply (Piper first, edge-tts behind it), with barge-in.
+4. `agent_voice.pipeline` answers from the loaded business card only and
+   speaks the reply, with barge-in. Two voice lanes are kept strictly
+   separate (see [Voice lanes](#voice-lanes)):
+   - **QR/WebRTC lane** (default, `AGENT_VOICE_LANE=qr`): with
+     `AGENT_VOICE_QR_BACKEND=gemini_live`, caller audio streams to a
+     server-side Gemini Live session grounded in the public CARD, with
+     transcript events, turn timings, server-reported barge-in and Piper
+     fallback. The browser never receives the provider key. Cartesia is
+     never selected in this lane.
+   - **SIP/managed lane** (`AGENT_VOICE_LANE=managed`): Cartesia Colby
+     (`sonic-2`) first with Piper fallback. No managed-lane runtime is
+     activated by the QR service.
 5. With `AGENT_VOICE_VIDEO=placeholder`, the same call carries a free,
    local, AI-labelled animated orb tile driven by the agent's outbound
    speech amplitude (no model, network request or credits).
@@ -57,7 +66,9 @@ src/agent_voice/
     __main__.py       Entry point: identity, relays, card, backends
     endpoint.py       Relay subscription + WebRTC media endpoint
     pipeline.py       Segmentation, STT, CARD-grounded LLM, TTS glue
-    tts.py            Piper (local) TTS with edge-tts fallback
+    gemini_live.py    QR/WebRTC Gemini Live session + Vault key-file resolver
+    lead_hook.py      Lead detection + loopback-first webhook delivery
+    tts.py            Piper (local) TTS with lane-gated Cartesia/edge fallback
     pronunciation.py  Piper text normalisation
     card_binding.py   CARD.md to Nostr identity binding
     card_memory.py    Per-card memory (never breaks a call)
@@ -100,6 +111,35 @@ Key environment variables: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`,
 `AGENT_VOICE_VIDEO` (`off` default, `placeholder` free AI-labelled orb),
 `AGENT_VOICE_ICE_SERVERS` (default `stun:stun.l.google.com:19302`). Full list in
 [docs/blueprint.md](docs/blueprint.md#configuration-environment).
+
+### Voice lanes
+
+- **QR/WebRTC** (`AGENT_VOICE_LANE=qr`, default): `AGENT_VOICE_QR_BACKEND=gemini_live`
+  enables server-side Gemini Live (`AGENT_VOICE_GEMINI_LIVE_MODEL`, default
+  `gemini-3.8-live`; `AGENT_VOICE_GEMINI_LIVE_VOICE`, default `Kore`) with
+  CARD grounding, input/output transcripts, turn timing logs and Piper
+  fallback if setup/audio fails. `AGENT_VOICE_QR_BACKEND=legacy` keeps the
+  local STT→LLM→Piper path. `AGENT_VOICE_TTS=cartesia` is refused in this lane
+  even when `CARTESIA_API_KEY` exists.
+- **SIP/managed** (`AGENT_VOICE_LANE=managed|sip|layer3`): Cartesia Colby
+  (`18f8d87b-0da9-4efa-b504-4580e303f7db`, `sonic-2`) is selected first when
+  `CARTESIA_API_KEY` is present, with Piper fallback. This lane is not wired
+  into the QR HTTP/WebRTC service.
+
+Provider keys stay server-side and out of git/systemd values:
+
+- `AGENT_VOICE_GEMINI_KEY_FILE` points at a regular, mode-`0600` NostLink
+  Vault secret file (for example
+  `/var/lib/openbot/.config/OpenBot/agent-api-keys/.vault/GEMINI_AI_STUDIO`).
+  It takes precedence over env `GEMINI_AI_STUDIO`, `GEMINI_AI_STUDIO2`, and
+  legacy `GEMINI_API_KEY`. The key is never returned by `/health`, logged, or
+  sent to the browser.
+- `GET /health` reports only `qr_backend`, `qr_backend_configured` (bool) and
+  `qr_model` alongside the existing status/card/backend fields.
+- Lead capture: `AGENT_VOICE_LEAD_HOOK_URL` may point at a loopback HTTP
+  endpoint by default (remote URLs require
+  `AGENT_VOICE_LEAD_HOOK_ALLOW_REMOTE=1`). Payloads carry caller-provided
+  contact details; logs record only reason/category/card/status, never PII.
 
 ## Tests
 

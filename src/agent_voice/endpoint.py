@@ -1242,6 +1242,15 @@ class VoiceEndpoint:
         if record.call_id:
             await self._teardown_pc(record.call_id)
             self._call_session.pop(record.call_id, None)
+        if record.pipeline is not None:
+            close = getattr(record.pipeline, "close", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception as e:
+                    log.warning("pipeline close failed for %s: %s",
+                                record.session_id[:8], e)
+            record.pipeline = None
         self.session_records.pop(record.session_id, None)
         started = record.created_at
         # Write one bounded learning so this card's agent accumulates call
@@ -1303,6 +1312,15 @@ class VoiceEndpoint:
                 frame = await track.recv()
                 for out in pipeline.resample_inbound(frame):
                     pcm16 = frame_pcm(out)
+                    # QR/WebRTC primary path: forward realtime caller audio to
+                    # Gemini Live when active. No-op for the legacy STT path.
+                    feed_live = getattr(pipeline, "feed_inbound_audio", None)
+                    if callable(feed_live):
+                        try:
+                            feed_live(pcm16)
+                        except Exception as live_exc:
+                            log.warning("gemini live inbound feed failed: %s",
+                                        type(live_exc).__name__)
                     level = rms16(pcm16)
                     frames_n += 1
                     rms_sum += level

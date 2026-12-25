@@ -124,7 +124,15 @@ try:
     @_app.get("/health")
     def health():
         card_id = (_card or {}).get("id") or (_card or {}).get("organizationId")
-        return {"status": "ok", "card_id": card_id, "backend": _agent_backend}
+        try:
+            from .gemini_live import live_status
+            qr = live_status()
+        except Exception:
+            qr = {"qr_backend": "legacy", "configured": False, "model": None}
+        return {"status": "ok", "card_id": card_id, "backend": _agent_backend,
+                "qr_backend": qr.get("qr_backend"),
+                "qr_backend_configured": bool(qr.get("configured")),
+                "qr_model": qr.get("model")}
 
     @_app.get("/public-card")
     def public_card_route():

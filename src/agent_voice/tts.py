@@ -1,10 +1,12 @@
 """Local sovereign TTS for the voice agent.
 
-Auto prioritizes a fast, clear local Piper voice (ONNX; offline). Neural
-engines are opt-in via AGENT_VOICE_TTS: Cartesia when its key is set, Kokoro
-(local ONNX; natural but higher latency on this CPU), or Gemini preview TTS
-(natural; free-tier 429s under multi-turn load). Piper remains the fallback
-so a network/quota failure can never leave the caller in silence.
+The QR/WebRTC caller lane uses local Piper first (and Gemini Live as its
+primary conversational path in pipeline.py); Cartesia is reserved for the
+SIP/managed lane selected by AGENT_VOICE_LANE=managed. Even when
+CARTESIA_API_KEY is present in the process environment, the QR lane never
+selects Cartesia, so Colby cannot become the final QR caller voice by accident.
+Piper remains the fallback so a network/quota failure never leaves a caller in
+silence.
 """
 from __future__ import annotations
 
@@ -28,6 +30,21 @@ log = logging.getLogger(__name__)
 _SENT_BOUNDARY = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])")
 DEFAULT_CARTESIA_VOICE_ID = "18f8d87b-0da9-4efa-b504-4580e303f7db"  # Colby — Lively Guy (owner-verified natural voice)
 DEFAULT_CARTESIA_MODEL = "sonic-2"
+CARTESIA_LANE = "managed"
+QR_LANE = "qr"
+_QRTESIA_WARNED = False
+
+
+def voice_lane(lane: str | None = None) -> str:
+    """Resolve the voice lane; unknown values fall back to the stricter QR lane."""
+    raw = (lane if lane is not None
+           else os.environ.get("AGENT_VOICE_LANE", QR_LANE)).strip().lower()
+    if raw in ("managed", "sip", "sip_managed", "sip-managed", "layer3"):
+        return CARTESIA_LANE
+    if raw in ("", "qr", "webrtc", "web", "caller"):
+        return QR_LANE
+    log.warning("unknown AGENT_VOICE_LANE=%r; treating as QR lane (Cartesia disabled)", raw)
+    return QR_LANE
 
 
 def split_sentences(text: str) -> list[str]:
@@ -349,13 +366,18 @@ class ChainSynthesizer:
         return b""
 
 
-def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
+def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None,
+                     lane: str | None = None):
     """Build the synthesizer chain, best available first.
+
+    Lane separation (AGENT_VOICE_LANE, default ``qr``):
+      qr       Piper/local first; Cartesia is never selected or allowed.
+      managed  SIP/managed lane: Cartesia/Colby first when keyed, Piper fallback.
 
     AGENT_VOICE_TTS           auto (default) | cartesia | kokoro | gemini | piper | edge
     AGENT_VOICE_PIPER_VOICE   path to a .onnx voice (default below)
     AGENT_VOICE_TTS_VOICE     edge-tts voice name (fallback)
-    CARTESIA_API_KEY          enables Cartesia neural voice (highest priority)
+    CARTESIA_API_KEY          enables Cartesia only in the managed lane
     CARTESIA_VOICE_ID         Cartesia voice UUID (default: Colby)
     CARTESIA_MODEL            Cartesia model id (default: sonic-2)
     KOKORO_MODEL_PATH         path to kokoro-v1.0.onnx (default below)
@@ -367,13 +389,24 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
     """
     prefer = (prefer if prefer is not None
               else os.environ.get("AGENT_VOICE_TTS", "auto")).lower()
+    resolved_lane = voice_lane(lane)
     model = _resolve_piper_voice()
     edge_voice = (tts_voice
                   or os.environ.get("AGENT_VOICE_TTS_VOICE", "en-US-AriaNeural"))
 
     parts = []
     cartesia_key = os.environ.get("CARTESIA_API_KEY", "").strip()
-    if prefer in ("auto", "cartesia") and cartesia_key:
+    cartesia_allowed = resolved_lane == CARTESIA_LANE
+    global _QRTESIA_WARNED
+    if cartesia_key and not cartesia_allowed and not _QRTESIA_WARNED:
+        log.info("Cartesia key present but excluded from QR/WebRTC lane; "
+                 "Piper remains the QR fallback")
+        _QRTESIA_WARNED = True
+    if prefer == "cartesia" and not cartesia_allowed:
+        raise RuntimeError(
+            "Cartesia is reserved for the SIP/managed lane; "
+            "QR/WebRTC callers never use Cartesia")
+    if prefer in ("auto", "cartesia") and cartesia_key and cartesia_allowed:
         parts.append(CartesiaSynthesizer(
             api_key=cartesia_key,
             voice_id=os.environ.get("CARTESIA_VOICE_ID", DEFAULT_CARTESIA_VOICE_ID).strip()
@@ -381,7 +414,7 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
             model_id=os.environ.get("CARTESIA_MODEL", DEFAULT_CARTESIA_MODEL).strip()
             or DEFAULT_CARTESIA_MODEL,
         ))
-    elif prefer == "cartesia":
+    elif prefer == "cartesia" and cartesia_allowed:
         raise RuntimeError("AGENT_VOICE_TTS=cartesia but CARTESIA_API_KEY is unset")
 
     # Explicitly selected neural engines run first; auto keeps the fast local
@@ -406,8 +439,13 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
         except Exception as e:
             raise RuntimeError(f"AGENT_VOICE_TTS=kokoro failed to load: {e}") from e
 
-    gemini_key = (os.environ.get("GEMINI_API_KEY", "").strip()
-                  or os.environ.get("GEMINI_AI_STUDIO", "").strip())
+    try:
+        from .gemini_live import resolve_gemini_api_key
+        gemini_key = resolve_gemini_api_key()
+    except Exception:
+        gemini_key = (os.environ.get("GEMINI_AI_STUDIO", "").strip()
+                      or os.environ.get("GEMINI_AI_STUDIO2", "").strip()
+                      or os.environ.get("GEMINI_API_KEY", "").strip())
     if prefer == "gemini" and not gemini_key:
         raise RuntimeError("AGENT_VOICE_TTS=gemini but GEMINI_API_KEY is unset")
     if prefer == "gemini" and gemini_key:
@@ -434,8 +472,9 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
         else:
             log.info("no piper model at %s; using fallback TTS", model)
 
-    # Network neural fallback only when local Piper cannot synthesize.
-    if prefer == "auto" and gemini_key:
+    # Network neural fallback only when local Piper cannot synthesize. The
+    # managed lane keeps Cartesia -> Piper and does not add the QR Gemini path.
+    if prefer == "auto" and gemini_key and resolved_lane == QR_LANE:
         parts.append(GeminiSynthesizer(
             api_key=gemini_key,
             voice=os.environ.get("GEMINI_TTS_VOICE", GeminiSynthesizer.DEFAULT_VOICE).strip()
@@ -444,7 +483,7 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None):
             or GeminiSynthesizer.DEFAULT_MODEL,
         ))
 
-    if prefer in ("auto", "edge"):
+    if prefer in ("auto", "edge") and resolved_lane == QR_LANE:
         try:
             import edge_tts  # noqa: F401
             parts.append(EdgeSynthesizer(edge_voice))

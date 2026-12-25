@@ -179,6 +179,27 @@ Voice: `AGENT_VOICE_STT_BACKEND`, `AGENT_VOICE_STT_MODEL`,
 `AGENT_VOICE_VIDEO` (`off`|`test`|`camera`|`avatar`|`placeholder`),
 `AGENT_VOICE_REQUIRE_ACTING_HASH`, `AGENT_VOICE_VERIFY_BINDING`,
 `AGENT_VOICE_AVATAR_SOURCE`.
+Voice lanes: `AGENT_VOICE_LANE` (`qr` default; `managed`|`sip`|`layer3` for
+the SIP/managed lane only — unknown values fail closed to `qr`),
+`AGENT_VOICE_QR_BACKEND` (`legacy` default | `gemini_live`),
+`AGENT_VOICE_GEMINI_KEY_FILE` (path to a mode-`0600` NostLink Vault secret
+file, e.g. `.../.vault/GEMINI_AI_STUDIO`; precedence over env
+`GEMINI_AI_STUDIO` → `GEMINI_AI_STUDIO2` → legacy `GEMINI_API_KEY`),
+`AGENT_VOICE_GEMINI_LIVE_MODEL` (default `gemini-3.8-live`),
+`AGENT_VOICE_GEMINI_LIVE_VOICE` (default `Kore`),
+`AGENT_VOICE_GEMINI_GREETING_TIMEOUT` (default `8` seconds, then Piper),
+`AGENT_VOICE_GEMINI_LIVE_WS_URL` (override for tests),
+`AGENT_VOICE_LEAD_HOOK_URL` (loopback HTTP endpoint by default) and
+`AGENT_VOICE_LEAD_HOOK_ALLOW_REMOTE=1` (required for non-loopback hooks).
+`AGENT_VOICE_QR_BACKEND=gemini_live` streams caller 16 kHz PCM to a
+server-side Gemini Live WebSocket grounded in the public CARD, emits
+transcript events and turn timings, honors `serverContent.interrupted` for
+barge-in, and falls back to Piper if live setup/audio fails. `GET /health`
+adds `qr_backend`, `qr_backend_configured`, `qr_model`. Cartesia Colby
+(`18f8d87b-0da9-4efa-b504-4580e303f7db`, `sonic-2`) is selected only when
+`AGENT_VOICE_LANE=managed` and `CARTESIA_API_KEY` is set; the QR lane never
+selects Cartesia. Provider values are never placed in git, unit files or
+health output.
 LLM (OpenAI-compatible): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`
 (`DEEPSEEK_API_KEY` also accepted for the deepseek backend).
 

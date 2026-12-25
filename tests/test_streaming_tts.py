@@ -44,21 +44,65 @@ def test_split_sentences_multiple():
     ]
 
 
-def test_make_synthesizer_prefers_cartesia_when_key_set():
-    with patch.dict(os.environ, {"AGENT_VOICE_TTS": "auto", "CARTESIA_API_KEY": "test-placeholder"}):
+def test_make_synthesizer_qr_never_selects_cartesia_even_with_key():
+    env = {
+        "AGENT_VOICE_TTS": "auto",
+        "AGENT_VOICE_LANE": "qr",
+        "CARTESIA_API_KEY": "test-placeholder",
+        "GEMINI_API_KEY": "test-placeholder",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        synth = make_synthesizer()
+    assert isinstance(synth, ChainSynthesizer)
+    assert not any(isinstance(p, CartesiaSynthesizer) for p in synth.parts)
+    assert isinstance(synth.parts[0], PiperSynthesizer)
+
+
+def test_make_synthesizer_qr_explicit_cartesia_is_refused():
+    env = {
+        "AGENT_VOICE_TTS": "cartesia",
+        "AGENT_VOICE_LANE": "qr",
+        "CARTESIA_API_KEY": "test-placeholder",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        with pytest.raises(RuntimeError, match="SIP/managed"):
+            make_synthesizer()
+
+
+def test_make_synthesizer_managed_lane_prefers_colby_cartesia():
+    with patch.dict(os.environ, {
+        "AGENT_VOICE_TTS": "auto",
+        "AGENT_VOICE_LANE": "managed",
+        "CARTESIA_API_KEY": "test-placeholder",
+    }, clear=True):
         synth = make_synthesizer()
     assert isinstance(synth, ChainSynthesizer)
     assert isinstance(synth.parts[0], CartesiaSynthesizer)
     assert synth.parts[0].voice_id == DEFAULT_CARTESIA_VOICE_ID
+    assert synth.parts[0].model_id == "sonic-2"
+    assert isinstance(synth.parts[1], PiperSynthesizer)
 
 
 def test_make_synthesizer_cartesia_without_key_fails_closed():
-    env = dict(os.environ)
-    env.pop("CARTESIA_API_KEY", None)
-    env["AGENT_VOICE_TTS"] = "cartesia"
+    env = {
+        "AGENT_VOICE_TTS": "cartesia",
+        "AGENT_VOICE_LANE": "managed",
+    }
     with patch.dict(os.environ, env, clear=True):
         with pytest.raises(RuntimeError, match="CARTESIA_API_KEY"):
             make_synthesizer()
+
+
+def test_make_synthesizer_gemini_alias_names_are_accepted():
+    env = {
+        "AGENT_VOICE_TTS": "gemini",
+        "AGENT_VOICE_LANE": "qr",
+        "GEMINI_AI_STUDIO2": "test-placeholder",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        synth = make_synthesizer()
+    assert isinstance(synth, ChainSynthesizer)
+    assert isinstance(synth.parts[0], GeminiSynthesizer)
 
 
 def test_chain_synthesizer_falls_back_on_error():
