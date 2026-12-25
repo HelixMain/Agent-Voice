@@ -92,6 +92,21 @@ sends a video track, `<div id=avatarTile>` becomes visible with
 caption; it is hidden again on hangup. The tile and its label are part of
 the shipped page, not a CSS overlay added only by tests.
 
+3D talking avatar (browser face/lip-sync layer): the caller imports a
+self-hosted subset of MIT `interviewflowai/talking-avatar` 0.3.2 (pinned
+commit in `caller/vendor/talking-avatar/README.md`) only when the avatar
+tile is shown. `TalkingAvatar` mounts a WebGL 2 canvas into `#avatar3d`,
+and once `ready` resolves the page adds `has-avatar3d`, which hides the
+server placeholder video/orb. The remote WebRTC audio stream is routed
+through one helper: the avatar's `attachStream()` plays the agent voice
+and lip-syncs from it; the `<audio id=remoteAudio>` element is paused and
+unmuted only as the fallback. `setStatus('thinking'|'listening')`
+mirrors the existing call state; speaking is detected from the audio.
+Any failure (no WebGL 2, missing asset, GLB load or audio attach error)
+keeps the existing AI-labelled orb/placeholder video and `<audio>`
+fallback; the AI badge and caption remain visible in both modes. No
+server change, account, API key or third-party request is required.
+
 ## Signalling sender routing (P0-1)
 
 Call routing trusts only the AUTHENTICATED inner sender from

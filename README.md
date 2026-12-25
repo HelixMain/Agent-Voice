@@ -34,10 +34,17 @@ configuration, and known limits.
    - **SIP/managed lane** (`AGENT_VOICE_LANE=managed`): Cartesia Colby
      (`sonic-2`) first with Piper fallback. No managed-lane runtime is
      activated by the QR service.
-5. With `AGENT_VOICE_VIDEO=placeholder`, the same call carries a free,
-   local, AI-labelled animated orb tile driven by the agent's outbound
-   speech amplitude (no model, network request or credits). The caller
-   page shows it in the `AI avatar` tile on the same QR scan/call.
+5. With `AGENT_VOICE_VIDEO=placeholder`, the same call optionally carries a
+   free, local, AI-labelled animated orb tile driven by the agent's outbound
+   speech amplitude (no model, network request or credits). In the browser,
+   the caller page mounts a self-hosted 3D talking avatar (MIT
+   `interviewflowai/talking-avatar`, vendored under
+   `caller/vendor/talking-avatar/`) in the `AI avatar` tile: it lip-syncs the
+   remote WebRTC agent audio in the browser (`attachStream`), preserves
+   Listening/Thinking/Speaking states and the visible `AI` badge, and plays
+   the audio itself (the `<audio>` fallback is paused so the voice is never
+   doubled). The server-side orb/video and the local orb remain the honest
+   fallback when WebGL 2 or any avatar asset fails.
 6. In the Gemini Live QR lane, the agent can call two CARD-bounded tools:
    `navigate_caller` (route to a confirmed `website`, `menu`, `booking`,
    or owner `contact` destination) and `end_call` (optional confirmed
@@ -92,6 +99,8 @@ src/agent_voice/
     card_memory.py    Per-card memory (never breaks a call)
     http_server.py    Optional HTTP chat bridge
 caller/index.html     Browser caller page (no install, no build)
+caller/vendor/talking-avatar/  Self-hosted MIT 3D talking avatar subset + licences
+caller/qr/            Canonical auto=1 QR PNG served by the caller page
 turn/                 coturn config + credential helper
 voices/               Bundled Piper voice model
 deploy/zeroclaw/      Example deploy config
@@ -183,7 +192,10 @@ python3 -m unittest tests.test_card_md_grounding_unittest
 The avatar-delivery tests skip by name with the reason when SID's optional
 `sid-render-adapters` package is absent; audio-only calls are unaffected.
 The built-in `AGENT_VOICE_VIDEO=placeholder` orb needs only aiortc/numpy and
-is covered by `tests/test_placeholder_avatar.py`.
+is covered by `tests/test_placeholder_avatar.py`. The browser 3D talking
+avatar (self-hosted bundle, model and Rocketbox GLB) is covered by
+`tests/test_talking_avatar.py`; its MIT, Microsoft Rocketbox and three.js
+notices live in `caller/vendor/talking-avatar/`.
 
 Live browser proof (needs Playwright in its own Python environment, a Chrome
 executable and a runtime venv with the repo requirements):

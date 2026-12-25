@@ -150,6 +150,14 @@
   #remoteVideo { position: absolute; inset: 0; display: none; width: 100%; height: 100%; object-fit: cover; }
   #avatarTile.has-video #remoteVideo { display: block; }
   #avatarTile.has-video #orbWrap { display: none; }
+  /* Browser-side 3D talking avatar (Talking Avatar, MIT, self-hosted subset). When active it replaces both the
+     server placeholder video and the local orb; if WebGL/assets fail the class is never set and the orb/video
+     fallback stays visible. */
+  #avatar3d { position: absolute; inset: 0; display: none; z-index: 1; background: radial-gradient(circle at 50% 42%, #16324a 0%, #0B2E35 72%); }
+  #avatar3d canvas { display: block; width: 100%; height: 100%; }
+  #avatarTile.has-avatar3d #avatar3d { display: block; }
+  #avatarTile.has-avatar3d #remoteVideo,
+  #avatarTile.has-avatar3d #orbWrap { display: none; }
   #orbWrap { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
   #orb { width: 108px; height: 108px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #FFC24B, #0E6B7A 55%, #0B2E35); box-shadow: 0 0 28px rgba(255,194,75,.35); display: flex; align-items: center; justify-content: center; gap: 5px; transform: scale(var(--orbScale, 1)); transition: transform 80ms linear, box-shadow 120ms linear; }
   #orb i { display: block; width: 5px; height: 34px; border-radius: 3px; background: rgba(255,255,255,.9); transform-origin: center; transform: scaleY(var(--bar, .25)); }
@@ -242,6 +250,19 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
   }
+
+  /* ── Canonical QR + auto-call link panel (2026-12-25) ── */
+  .qr-panel { display: grid; grid-template-columns: 192px minmax(0, 1fr); gap: 1.25rem; align-items: center; border-color: rgba(255,194,75,.62); background: linear-gradient(135deg, rgba(255,255,255,.97), rgba(255,244,214,.88)); }
+  .qr-panel img { width: 192px; height: 192px; padding: 9px; border-radius: 12px; background: #fff; display: block; box-shadow: 0 12px 28px rgba(11,46,53,.14); }
+  .qr-panel h2 { margin-bottom: .35rem; }
+  .qr-panel .qr-label { margin: .65rem 0 .18rem; font-size: .68rem; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; color: var(--nl-muted); }
+  .qr-panel .qr-link { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; line-height: 1.5; color: var(--nl-ink); word-break: break-all; text-decoration: underline; text-decoration-color: rgba(255,90,60,.5); text-underline-offset: 3px; }
+  .qr-panel .qr-actions { display: flex; gap: .55rem; flex-wrap: wrap; margin-top: .8rem; }
+  .qr-panel .qr-actions .btn { padding: .58rem .95rem; font-size: .82rem; }
+  @media (max-width: 620px) {
+    .qr-panel { grid-template-columns: 1fr; justify-items: center; text-align: center; }
+    .qr-panel img { width: 172px; height: 172px; }
+  }
 </style>
 </head>
 <body>
@@ -269,6 +290,7 @@
       <a href="#about">Company</a>
       <a href="#plans">Plans</a>
       <a href="#doors">Doors</a>
+      <a href="#scanCall">QR / share</a>
       <a href="#liveCall">Live call</a>
     </nav>
   </div>
@@ -336,6 +358,21 @@
         <button id="routeMenu" class="btn btn-ghost" type="button">Services &amp; offers</button>
         <button id="routeChat" class="btn btn-ghost" type="button">Chat with the agent</button>
         <button id="routeDismiss" class="btn btn-ghost" type="button">Dismiss</button>
+      </div>
+    </section>
+
+    <section class="panel qr-panel" id="scanCall" aria-label="Scan to call NostLink">
+      <img src="/qr/nostlink-caller.png" width="192" height="192" alt="QR code to open the NostLink auto-call page on caller.helixmain.duckdns.org">
+      <div>
+        <p class="eyebrow">Scan to call</p>
+        <h2>Open this auto-call page on your phone.</h2>
+        <p class="sec-sub">The QR opens the canonical NostLink caller with the npub preset, so the call starts automatically after the microphone gate.</p>
+        <p class="qr-label">Canonical auto-call link</p>
+        <a class="qr-link" id="canonicalCallLink" href="https://caller.helixmain.duckdns.org/?npub=npub1c3pm7warxh556ljg8lxvylj3gn3lgeransv3w8vk6vwkmp5lcchqczgar9&name=NostLink&auto=1">https://caller.helixmain.duckdns.org/?npub=npub1c3pm7warxh556ljg8lxvylj3gn3lgeransv3w8vk6vwkmp5lcchqczgar9&amp;name=NostLink&amp;auto=1</a>
+        <div class="qr-actions">
+          <a class="btn btn-primary" href="https://caller.helixmain.duckdns.org/?npub=npub1c3pm7warxh556ljg8lxvylj3gn3lgeransv3w8vk6vwkmp5lcchqczgar9&name=NostLink&auto=1">Open canonical auto-call link</a>
+          <a class="btn btn-ghost" href="https://helixmain.duckdns.org/card.html">View public card</a>
+        </div>
       </div>
     </section>
 
@@ -413,6 +450,7 @@
 
 <div id="avatarTile" hidden role="region" aria-label="AI avatar pop-up">
   <video id="remoteVideo" autoplay playsinline muted></video>
+  <div id="avatar3d" aria-hidden="true"></div>
   <div id="orbWrap"><div id="orb" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div></div>
   <span class="aiBadge" aria-label="AI avatar">AI</span>
   <span class="avatarCaption" id="avatarCaption">AI avatar</span>
@@ -484,6 +522,7 @@ const avatarMin = document.getElementById('avatarMin');
 const avatarToggle = document.getElementById('avatarToggle');
 const orb = document.getElementById('orb');
 const orbBars = [...document.querySelectorAll('#orb i')];
+const avatar3d = document.getElementById('avatar3d');
 const transcriptPanel = document.getElementById('transcriptPanel');
 const transcriptLines = document.getElementById('transcriptLines');
 const callStats = document.getElementById('callStats');
@@ -860,6 +899,20 @@ let remoteLevel = 0, micLevel = 0;
 let visualRaf = null, stateTimer = null;
 let inCall = false;
 
+// ---- 3D talking avatar (browser face + lip sync; MIT Talking Avatar, self-hosted) ----
+// The avatar listens to the same remote WebRTC audio stream and plays it itself;
+// when active remoteAudio is paused and muted so the caller never hears the agent
+// twice. Any failure (no WebGL 2, missing asset, audio attach error) drops back
+// to the existing AI-labelled orb/server placeholder without breaking the call.
+const TALKING_AVATAR_BASE = './vendor/talking-avatar/';
+let talkingAvatar = null;
+let avatar3dReady = false;
+let avatar3dFailed = false;
+let avatar3dLoading = null;
+let avatarModelBlobUrl = null;
+let pendingRemoteStream = null;
+let remoteAudioViaAvatar = false;
+
 function initAudioCues() {
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
@@ -936,6 +989,171 @@ function updateStats() {
   callStats.textContent = parts.join(' · ');
 }
 
+// ---- Browser 3D talking avatar helpers ------------------------------------
+function syncAvatarStatus() {
+  if (!talkingAvatar || avatar3dFailed) return;
+  try { talkingAvatar.setStatus(uiState === 'thinking' ? 'thinking' : 'listening'); } catch (e) {}
+}
+
+function playRemoteAudioFallback(stream) {
+  if (!stream) return;
+  remoteAudioViaAvatar = false;
+  remoteAudio.muted = false;
+  if (remoteAudio.srcObject !== stream) remoteAudio.srcObject = stream;
+  remoteAudio.play().catch(() => {});
+}
+
+function fallbackFromTalkingAvatar(reason) {
+  if (avatar3dFailed) return;
+  avatar3dFailed = true;
+  avatar3dReady = false;
+  window.__lastAvatarError = String((reason && reason.message) || reason || '');
+  try { talkingAvatar?.dispose(); } catch (e) {}
+  talkingAvatar = null;
+  try { if (avatarModelBlobUrl) URL.revokeObjectURL(avatarModelBlobUrl); } catch (e) {}
+  avatarModelBlobUrl = null;
+  avatarTile.classList.remove('has-avatar3d');
+  avatarTile.dataset.avatarRenderer = 'placeholder-fallback';
+  avatar3d.replaceChildren();
+  avatar3d.style.display = '';
+  avatar3d.style.visibility = '';
+  if (pendingRemoteStream) playRemoteAudioFallback(pendingRemoteStream);
+  syncAvatarStatus();
+}
+
+async function attachAvatarStream(stream) {
+  if (!talkingAvatar || avatar3dFailed || !stream) return false;
+  let settled = false;
+  // If the browser holds the avatar's AudioContext until a gesture, fall back to
+  // the audio element after a short moment so the caller still hears the agent.
+  const guard = setTimeout(() => {
+    if (!settled && !avatar3dFailed && pendingRemoteStream === stream && !remoteAudioViaAvatar) {
+      playRemoteAudioFallback(stream);
+    }
+  }, 700);
+  try {
+    await talkingAvatar.attachStream(stream);
+    settled = true;
+    clearTimeout(guard);
+    if (avatar3dFailed || !talkingAvatar || pendingRemoteStream !== stream) return false;
+    remoteAudioViaAvatar = true;
+    remoteAudio.muted = true;
+    remoteAudio.pause();
+    remoteAudio.srcObject = null;
+    return true;
+  } catch (error) {
+    settled = true;
+    clearTimeout(guard);
+    console.warn('3D talking avatar audio attach failed; keeping fallback audio:', error);
+    fallbackFromTalkingAvatar(error);
+    return false;
+  }
+}
+
+async function initTalkingAvatar() {
+  if (avatar3dReady) return true;
+  if (avatar3dFailed) return false;
+  if (avatar3dLoading) return avatar3dLoading;
+  avatarTile.dataset.avatarRenderer = 'loading';
+  avatar3dLoading = (async () => {
+    let candidate = null;
+    try {
+      if (!window.WebGL2RenderingContext) throw new Error('WebGL 2 is unavailable');
+      const probe = document.createElement('canvas');
+      if (!probe.getContext('webgl2')) throw new Error('WebGL 2 context is unavailable');
+      const base = new URL(TALKING_AVATAR_BASE, document.baseURI).href;
+      const modelUrl = new URL('viseme-model.bin', base).href;
+      const avatarUrl = new URL('female.glb', base).href;
+      // Self-hosted assets only: fail before painting if either is missing.
+      const modelRes = await fetch(modelUrl);
+      if (!modelRes.ok) throw new Error('viseme model HTTP ' + modelRes.status);
+      const modelBytes = await modelRes.arrayBuffer();
+      const modelBlobUrl = URL.createObjectURL(new Blob([modelBytes], { type: 'application/octet-stream' }));
+      avatarModelBlobUrl = modelBlobUrl;
+      const mod = await import(new URL('talking-avatar.bundle.js', base).href);
+      if (!mod || typeof mod.TalkingAvatar !== 'function') throw new Error('talking-avatar bundle missing');
+      // Give the container its real size without revealing it until ready.
+      avatar3d.style.display = 'block';
+      avatar3d.style.visibility = 'hidden';
+      candidate = new mod.TalkingAvatar({
+        container: avatar3d,
+        avatarUrl,
+        modelUrl: modelBlobUrl,
+        streamDelayMs: 140,
+        onError: error => {
+          window.__lastAvatarError = String((error && error.message) || error);
+          console.warn('3D talking avatar:', error);
+        },
+      });
+      await candidate.ready;
+      if (avatar3dFailed) throw new Error('3D avatar cancelled after error');
+      talkingAvatar = candidate;
+      candidate = null;
+      avatar3dReady = true;
+      avatarTile.classList.add('has-avatar3d');
+      avatarTile.dataset.avatarRenderer = 'talking-avatar-3d';
+      avatar3d.style.display = '';
+      avatar3d.style.visibility = '';
+      syncAvatarStatus();
+      return true;
+    } catch (error) {
+      console.warn('3D avatar unavailable; keeping AI-labelled orb/video fallback:', error);
+      try { candidate?.dispose(); } catch (e) {}
+      try { talkingAvatar?.dispose(); } catch (e) {}
+      talkingAvatar = null;
+      try { if (avatarModelBlobUrl) URL.revokeObjectURL(avatarModelBlobUrl); } catch (e) {}
+      avatarModelBlobUrl = null;
+      avatar3dReady = false;
+      avatar3dFailed = true;
+      window.__lastAvatarError = String((error && error.message) || error);
+      avatarTile.classList.remove('has-avatar3d');
+      avatarTile.dataset.avatarRenderer = 'placeholder-fallback';
+      avatar3d.replaceChildren();
+      avatar3d.style.display = '';
+      avatar3d.style.visibility = '';
+      if (pendingRemoteStream) playRemoteAudioFallback(pendingRemoteStream);
+      return false;
+    } finally {
+      avatar3dLoading = null;
+    }
+  })();
+  return avatar3dLoading;
+}
+
+function routeRemoteAudio(stream) {
+  pendingRemoteStream = stream;
+  attachRemoteTap(stream);
+  const gestureSeen = !navigator.userActivation || navigator.userActivation.hasBeenActive;
+  if (avatar3dReady && talkingAvatar && !avatar3dFailed && gestureSeen) {
+    attachAvatarStream(stream);
+  } else {
+    playRemoteAudioFallback(stream);
+    if (!avatar3dFailed) {
+      initTalkingAvatar().then(ok => {
+        if (ok && pendingRemoteStream === stream) attachAvatarStream(stream);
+      });
+    }
+  }
+  updateStats();
+}
+
+// Diagnostic surface for automated browser proofs (synthetic remote audio and
+// renderer/fallback assertions). It only exposes the same local stream router
+// the WebRTC track handler uses; nothing here is used by a normal call path.
+window.__nostlinkAvatar = {
+  init: initTalkingAvatar,
+  routeRemoteStream: routeRemoteAudio,
+  state: () => ({
+    renderer: avatarTile.dataset.avatarRenderer || null,
+    ready: avatar3dReady,
+    failed: avatar3dFailed,
+    viaAvatar: remoteAudioViaAvatar,
+    uiState,
+    lastError: window.__lastAvatarError || null,
+    canvas: !!avatar3d.querySelector('canvas'),
+  }),
+};
+
 function setUiState(next, detail = '') {
   uiState = next;
   status.dataset.state = next;
@@ -958,6 +1176,7 @@ function setUiState(next, detail = '') {
     avatarTile.hidden = false;
     avatarToggle.hidden = true;
   }
+  syncAvatarStatus();
   updateStats();
 }
 
@@ -1245,9 +1464,7 @@ async function openPeer(resuming) {
       avatarTile.hidden = false;
     } else {
       if (callTiming.firstAudioAt == null) callTiming.firstAudioAt = performance.now();
-      remoteAudio.srcObject = e.streams[0];
-      remoteAudio.play().catch(() => {});
-      attachRemoteTap(e.streams[0]);
+      routeRemoteAudio(e.streams[0]);
       updateStats();
     }
   };
@@ -1368,6 +1585,7 @@ async function startCall(opts = {}) {
   if (autoGate) autoGate.hidden = true;
   liveCallPanel.classList.add('auto-active');
   initAudioCues();
+  initTalkingAvatar();
   btn.disabled = true;
   if (autoGateBtn) autoGateBtn.disabled = true;
   avatarTile.hidden = false;
@@ -1484,6 +1702,11 @@ function cleanup() {
   try { transcriptChannel?.close(); } catch {}
   transcriptChannel = null;
   pc?.close(); pc = null;
+  try { talkingAvatar?.detachStream(); } catch (e) {}
+  pendingRemoteStream = null;
+  remoteAudioViaAvatar = false;
+  remoteAudio.muted = false;
+  remoteAudio.pause();
   stream?.getTracks().forEach(t => t.stop()); stream = null;
   resetAudioTaps();
   avatarTile.hidden = true;
@@ -1510,7 +1733,10 @@ window.addEventListener('beforeunload', () => { if (pc) sendSignal('hangup', { r
 // above appears and a single tap starts the same call. ?autocall=0 opts out.
 function unlockAudioOnGesture() {
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-  if (remoteAudio && inCall && remoteAudio.paused) remoteAudio.play().catch(() => {});
+  if (remoteAudio && inCall && remoteAudio.paused && !remoteAudioViaAvatar) remoteAudio.play().catch(() => {});
+  if (talkingAvatar && avatar3dReady && pendingRemoteStream && inCall && !remoteAudioViaAvatar) {
+    attachAvatarStream(pendingRemoteStream);
+  }
   if (autoGate && !autoGate.hidden && (pc || stream)) autoGate.hidden = true;
 }
 window.addEventListener('pointerdown', unlockAudioOnGesture, { passive: true });
@@ -1528,6 +1754,7 @@ function attemptAutoCall() {
   document.getElementById('liveCall').scrollIntoView({ behavior: 'smooth', block: 'start' });
   avatarTile.hidden = false;
   avatarCaption.textContent = 'AI avatar · Auto-connecting';
+  initTalkingAvatar();
   setTimeout(() => {
     if (!pc && !stream && !startingCall) startCall({ auto: true });
   }, 420);
