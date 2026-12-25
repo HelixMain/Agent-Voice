@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 import urllib.request
 from pathlib import Path
@@ -32,7 +33,43 @@ DEFAULT_CARTESIA_VOICE_ID = "18f8d87b-0da9-4efa-b504-4580e303f7db"  # Colby — 
 DEFAULT_CARTESIA_MODEL = "sonic-2"
 CARTESIA_LANE = "managed"
 QR_LANE = "qr"
+CARTESIA_KEY_FILE_ENV = "AGENT_VOICE_CARTESIA_KEY_FILE"
 _QRTESIA_WARNED = False
+
+
+def resolve_cartesia_api_key(allowed: bool = False) -> str:
+    """Resolve the Cartesia key server-side only for the managed/SIP lane.
+
+    Precedence:
+      1. ``AGENT_VOICE_CARTESIA_KEY_FILE`` — points at the NostLink Vault
+         secret file (for example ``.../.vault/CARTESIA``), read in-process
+         only when the resolved lane is managed/SIP; the file must be a
+         regular file with no group/other permissions;
+      2. ``CARTESIA_API_KEY`` env fallback (tests / managed-lane process env).
+
+    The QR/WebRTC lane never reads the Vault file or selects Cartesia, even
+    when the file or env key exists. Keys are never logged or returned in
+    health output.
+    """
+    if allowed:
+        key_file = os.environ.get(CARTESIA_KEY_FILE_ENV, "").strip()
+        if key_file:
+            try:
+                st = os.stat(key_file)
+                if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077):
+                    log.warning("cartesia key file refused: must be a regular "
+                                "file with no group/other permissions")
+                else:
+                    with open(key_file, "r", encoding="utf-8") as fh:
+                        val = fh.read().strip()
+                    if val:
+                        return val
+            except OSError:
+                log.warning("cartesia key file configured but unreadable")
+        return os.environ.get("CARTESIA_API_KEY", "").strip()
+    # QR lane: never read a Vault key file. Only observe the legacy env key to
+    # explain once why the managed-lane voice is excluded.
+    return os.environ.get("CARTESIA_API_KEY", "").strip()
 
 
 def voice_lane(lane: str | None = None) -> str:
@@ -378,6 +415,8 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None,
     AGENT_VOICE_PIPER_VOICE   path to a .onnx voice (default below)
     AGENT_VOICE_TTS_VOICE     edge-tts voice name (fallback)
     CARTESIA_API_KEY          enables Cartesia only in the managed lane
+    AGENT_VOICE_CARTESIA_KEY_FILE  managed lane only: path to mode-0600
+                              NostLink Vault secret file for Cartesia
     CARTESIA_VOICE_ID         Cartesia voice UUID (default: Colby)
     CARTESIA_MODEL            Cartesia model id (default: sonic-2)
     KOKORO_MODEL_PATH         path to kokoro-v1.0.onnx (default below)
@@ -395,8 +434,8 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None,
                   or os.environ.get("AGENT_VOICE_TTS_VOICE", "en-US-AriaNeural"))
 
     parts = []
-    cartesia_key = os.environ.get("CARTESIA_API_KEY", "").strip()
     cartesia_allowed = resolved_lane == CARTESIA_LANE
+    cartesia_key = resolve_cartesia_api_key(allowed=cartesia_allowed)
     global _QRTESIA_WARNED
     if cartesia_key and not cartesia_allowed and not _QRTESIA_WARNED:
         log.info("Cartesia key present but excluded from QR/WebRTC lane; "
@@ -415,7 +454,8 @@ def make_synthesizer(tts_voice: str | None = None, prefer: str | None = None,
             or DEFAULT_CARTESIA_MODEL,
         ))
     elif prefer == "cartesia" and cartesia_allowed:
-        raise RuntimeError("AGENT_VOICE_TTS=cartesia but CARTESIA_API_KEY is unset")
+        raise RuntimeError("AGENT_VOICE_TTS=cartesia but CARTESIA_API_KEY is unset "
+                           "(and no readable AGENT_VOICE_CARTESIA_KEY_FILE)")
 
     # Explicitly selected neural engines run first; auto keeps the fast local
     # Piper voice first so first-audio latency stays sub-second.

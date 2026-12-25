@@ -842,6 +842,37 @@ class VoiceEndpoint:
             elif len(pending_transcript) < 64:
                 pending_transcript.append(payload)
 
+        def _send_action(event: dict) -> None:
+            """Deliver a CARD-bounded agent navigation/end-call action.
+
+            The action rides the same encrypted transcript data channel as
+            transcript events (never a relay), then an end_call schedules a
+            Nostr hangup after queued goodbye audio has had time to finish.
+            """
+            payload = dict(event or {})
+            payload.setdefault("type", "action")
+            _send_transcript(payload)
+            if payload.get("action") != "end_call":
+                return
+
+            async def _finish_after_goodbye():
+                try:
+                    deadline = time.time() + 8.0
+                    while (outbound is not None
+                           and outbound.queued_seconds() > 0.05
+                           and time.time() < deadline
+                           and not record.finished):
+                        await asyncio.sleep(0.15)
+                    if not record.finished:
+                        await asyncio.sleep(0.35)
+                    await self._end_call_by_agent(
+                        sig.call_id, record, reason="agent ended call")
+                except Exception as exc:
+                    log.warning("agent end_call failed for %s: %s",
+                                sig.call_id[:8], type(exc).__name__)
+
+            asyncio.ensure_future(_finish_after_goodbye())
+
         @pc.on("datachannel")
         def on_datachannel(channel):
             nonlocal transcript_dc
@@ -904,6 +935,8 @@ class VoiceEndpoint:
                 pipeline.outbound = outbound
                 if hasattr(pipeline, "set_transcript_callback"):
                     pipeline.set_transcript_callback(_send_transcript)
+                if hasattr(pipeline, "set_action_callback"):
+                    pipeline.set_action_callback(_send_action)
                 log.info("voice pipeline reused for resumed session %s",
                          record.session_id)
             else:
@@ -916,7 +949,8 @@ class VoiceEndpoint:
                     # active (a resumed call sees the very same list).
                     history=record.turns,
                     on_turn=lambda u, a: record.touch(),
-                    on_transcript=_send_transcript)
+                    on_transcript=_send_transcript,
+                    on_action=_send_action)
                 record.pipeline = pipeline
             log.info(f"voice pipeline attached for {sig.call_id[:8]}...")
             if self.session_context is not None:
@@ -1383,6 +1417,29 @@ class VoiceEndpoint:
             log.debug(f"ICE candidate added for {sig.call_id[:8]}...")
         except Exception as e:
             log.warning(f"addIceCandidate failed for {sig.call_id[:8]}: {e}")
+
+    async def _end_call_by_agent(self, call_id: str, record,
+                                 reason: str = "agent ended call") -> None:
+        """Send a terminal hangup to the bound caller and close the session.
+
+        Used only when the live agent calls the CARD-bounded end_call tool
+        after a short goodbye or confirmed route action.
+        """
+        if record is None or record.finished:
+            return
+        caller_pubkey = getattr(record, "caller_pubkey", None)
+        if caller_pubkey is not None and HAS_VERIFIED_PARSER:
+            try:
+                event = build_signal_wrap(
+                    self.identity, caller_pubkey,
+                    json.dumps({"type": SignalType.HANGUP.value,
+                                "call_id": call_id,
+                                "reason": reason}))
+                await self._publish(event)
+            except Exception as exc:
+                log.warning("agent hangup signal failed for %s: %s",
+                            call_id[:8], type(exc).__name__)
+        await self._close_call(call_id, reason=reason)
 
     async def _close_call(self, call_id: str, reason: str = "") -> None:
         """Close a call for good (caller hangup, refused call, grace expiry).

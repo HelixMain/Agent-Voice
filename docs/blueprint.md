@@ -194,12 +194,18 @@ file, e.g. `.../.vault/GEMINI_AI_STUDIO`; precedence over env
 `AGENT_VOICE_QR_BACKEND=gemini_live` streams caller 16 kHz PCM to a
 server-side Gemini Live WebSocket grounded in the public CARD, emits
 transcript events and turn timings, honors `serverContent.interrupted` for
-barge-in, and falls back to Piper if live setup/audio fails. `GET /health`
+barge-in, and falls back to Piper if live setup/audio fails. It also declares
+two CARD-bounded tools (`navigate_caller`, `end_call`); the server validates
+targets against the public CARD only and forwards an action event over the
+encrypted transcript data channel, with `end_call` sending a terminal Nostr
+hangup after queued goodbye audio. `GET /health`
 adds `qr_backend`, `qr_backend_configured`, `qr_model`. Cartesia Colby
 (`18f8d87b-0da9-4efa-b504-4580e303f7db`, `sonic-2`) is selected only when
-`AGENT_VOICE_LANE=managed` and `CARTESIA_API_KEY` is set; the QR lane never
-selects Cartesia. Provider values are never placed in git, unit files or
-health output.
+`AGENT_VOICE_LANE=managed` and `AGENT_VOICE_CARTESIA_KEY_FILE` (NostLink
+Vault mode-0600 file) or `CARTESIA_API_KEY` resolves; the QR lane never reads
+the Vault file or selects Cartesia. Provider values are never placed in git,
+unit files or health output. The managed TTS selector is tested but the live
+FreeSWITCH SIP gateway has no agent-voice media bridge yet.
 LLM (OpenAI-compatible): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`
 (`DEEPSEEK_API_KEY` also accepted for the deepseek backend).
 
@@ -222,5 +228,12 @@ With dependencies installed and `PYTHONPATH=src`:
   unless its creds service is run.
 - CARD formats newer than 0.2 are refused (fail closed) until the
   parser adopts them; interface changes are coordinated via Bino.
+- Agent `booking` routing is available only when the public CARD publishes
+  a confirmed `booking_url`/`booking.url` (or `links.booking`). The current
+  `dna_nostlink_v1` card has none, so booking requests must be reported as
+  unconfirmed and answered with the confirmed website/contact instead.
+- The SIP/managed Cartesia lane has no managed runtime/media bridge on this
+  host; `helix-agent-voice.service` is the QR HTTP/Nostr WebRTC endpoint
+  only and refuses Cartesia inside the QR lane.
 - The HTTP bridge replies through the same CardGroundedAgent; it is a
   chat bridge, not a substitute for a verified WebRTC call.

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NostLink · AI voice agent</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230B2E35'/%3E%3Ccircle cx='11' cy='13' r='4' fill='%23FFC24B'/%3E%3Ccircle cx='21' cy='19' r='4' fill='%23FF5A3C'/%3E%3C/svg%3E">
 <meta name="description" content="Talk, chat, or email the business agent grounded only in the owner-confirmed public CARD.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -193,6 +194,54 @@
   #chatSend { padding: .7rem 1rem; border-radius: .7rem; border: 0; background: var(--nl-violet); color: #fff; font-weight: 800; cursor: pointer; }
   footer { text-align: center; color: #5D7073; font-size: .76rem; padding: 1.4rem 1rem 6rem; }
   .hidden { display: none !important; }
+
+  /* ── QR scan landing: auto-call gate, agent route, avatar, motion ── */
+  :focus-visible { outline: 3px solid #FFC24B; outline-offset: 2px; }
+  .auto-gate {
+    display: flex; align-items: center; justify-content: center; gap: .6rem; flex-wrap: wrap;
+    margin: .85rem auto 0; padding: .6rem .75rem; max-width: 34rem;
+    border-radius: 14px; border: 1px solid rgba(255,194,75,.55);
+    background: linear-gradient(135deg, rgba(255,194,75,.16), rgba(255,90,60,.10));
+    color: var(--nl-ink); font-size: .84rem; font-weight: 700;
+  }
+  .auto-gate[hidden] { display: none; }
+  .auto-gate .btn { padding: .55rem 1rem; font-size: .84rem; }
+  .liveCall { transition: border-color .22s ease, box-shadow .22s ease; }
+  .liveCall.auto-active { border-color: rgba(255,90,60,.45); box-shadow: 0 18px 48px rgba(11,46,53,.14); }
+  .route-panel {
+    position: relative; overflow: hidden;
+    border-color: rgba(255,194,75,.42);
+    background: linear-gradient(150deg, rgba(255,90,60,.13), rgba(14,107,122,.12)), var(--card);
+    animation: routeIn .42s cubic-bezier(.22,.61,.36,1) both;
+  }
+  .route-panel[hidden] { display: none; }
+  .route-panel::after {
+    content: ""; position: absolute; right: -60px; top: -90px; width: 220px; height: 220px;
+    border-radius: 50%; background: radial-gradient(circle, rgba(255,194,75,.28), transparent 68%); pointer-events: none;
+  }
+  .route-panel > * { position: relative; z-index: 1; }
+  .route-panel .eyebrow { color: var(--nl-violet); margin-bottom: .25rem; }
+  .route-panel h2 { font-size: 1.25rem; margin-bottom: .25rem; }
+  .route-actions { display: flex; gap: .55rem; flex-wrap: wrap; margin-top: .85rem; align-items: center; }
+  .route-actions .btn { border: 0; cursor: pointer; padding: .68rem 1.05rem; font-size: .86rem; font-family: inherit; font-weight: 800; }
+  .route-actions a.btn { text-decoration: none; }
+  .route-actions .btn-ghost { background: #fff; color: var(--nl-ink); border: 1px solid #C9DEDC; }
+  #routePrimary[hidden] { display: none; }
+  @keyframes routeIn { from { opacity: 0; transform: translateY(10px) scale(.99); } to { opacity: 1; transform: none; } }
+  .wrap > .panel, .wrap > .grid { animation: panelIn .5s cubic-bezier(.22,.61,.36,1) both; }
+  @keyframes panelIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  @view-transition { navigation: auto; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 240ms; animation-timing-function: cubic-bezier(.22,.61,.36,1); }
+  @media (max-width: 620px) {
+    #avatarTile { width: min(196px, calc(100vw - 1.5rem)); right: .75rem; bottom: .75rem; }
+    #orb { width: 78px; height: 78px; }
+    .hero { padding-top: 1.4rem; }
+    .route-actions .btn { flex: 1 1 auto; justify-content: center; min-height: 44px; }
+    .auto-gate .btn { min-height: 44px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
+  }
 </style>
 </head>
 <body>
@@ -252,6 +301,10 @@
         <button id="callBtn" type="button">📞 Call</button>
         <button id="muteBtn" type="button" hidden>Mute</button>
       </div>
+      <div id="autoGate" class="auto-gate" hidden role="status" aria-live="polite">
+        <span id="autoGateText">Tap once to allow the microphone and start the call.</span>
+        <button id="autoGateBtn" class="btn btn-primary" type="button">Start call</button>
+      </div>
       <div id="micMeter" hidden>
         <span class="meterBars" id="micBars"><i></i><i></i><i></i><i></i><i></i></span>
         <span id="micLabel">Mic listening</span>
@@ -274,6 +327,18 @@
   </div>
 
   <div class="wrap">
+    <section class="panel route-panel" id="routePanel" hidden role="region" aria-live="polite" aria-label="Next step from the agent">
+      <p class="eyebrow" id="routeEyebrow">Next step from the agent</p>
+      <h2 id="routeTitle">Where would you like to go?</h2>
+      <p class="sec-sub" id="routeText"></p>
+      <div class="route-actions">
+        <a id="routePrimary" class="btn btn-primary" href="#plans">Open</a>
+        <button id="routeMenu" class="btn btn-ghost" type="button">Services &amp; offers</button>
+        <button id="routeChat" class="btn btn-ghost" type="button">Chat with the agent</button>
+        <button id="routeDismiss" class="btn btn-ghost" type="button">Dismiss</button>
+      </div>
+    </section>
+
     <section class="panel" id="plans">
       <h2>Services &amp; offers</h2>
       <p class="sec-sub">Published from the owner-confirmed CARD only. Anything not listed is escalated to the owner.</p>
@@ -428,6 +493,18 @@ const bizTagline = document.getElementById('bizTagline');
 const bizPitch = document.getElementById('bizPitch');
 const footBrand = document.getElementById('footBrand');
 const footCard = document.getElementById('footCard');
+const autoGate = document.getElementById('autoGate');
+const autoGateText = document.getElementById('autoGateText');
+const autoGateBtn = document.getElementById('autoGateBtn');
+const routePanel = document.getElementById('routePanel');
+const routeEyebrow = document.getElementById('routeEyebrow');
+const routeTitle = document.getElementById('routeTitle');
+const routeText = document.getElementById('routeText');
+const routePrimary = document.getElementById('routePrimary');
+const routeMenu = document.getElementById('routeMenu');
+const routeChat = document.getElementById('routeChat');
+const routeDismiss = document.getElementById('routeDismiss');
+const liveCallPanel = document.getElementById('liveCall');
 function setStatus(t) { status.textContent = t; }
 document.title = queryName + ' · AI voice agent';
 bizNameEl.textContent = queryName;
@@ -626,8 +703,9 @@ function addTranscriptLine(role, text) {
 function receiveTranscript(raw) {
   let ev;
   try { ev = JSON.parse(raw); } catch (e) { return; }
-  if (!ev || ev.type !== 'transcript') return;
-  addTranscriptLine(ev.role, ev.text);
+  if (!ev || typeof ev !== 'object') return;
+  if (ev.type === 'transcript') { addTranscriptLine(ev.role, ev.text); return; }
+  if (ev.type === 'action') handleAgentAction(ev);
 }
 let transcriptChannel = null;
 
@@ -684,6 +762,73 @@ function openChat() {
 }
 document.getElementById('doorChat').onclick = openChat;
 document.getElementById('heroChatBtn').onclick = openChat;
+
+// ---- Agent routes: webpage / booking / menu / contact ----------------------
+function safeActionUrl(raw) {
+  const s = String(raw || '').trim();
+  if (s === '#plans' || s === '#doors' || s === '#liveCall' || s === '#chatPanel') return s;
+  if (/^(https?:\/\/|mailto:|tel:)/i.test(s)) return s;
+  return '';
+}
+function hideRoutePanel() {
+  routePanel.hidden = true;
+  delete window.__lastAgentAction;
+}
+function scrollToTarget(sel) {
+  const el = sel === '#plans' ? document.getElementById('plans') : document.querySelector(sel);
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function handleAgentAction(ev) {
+  const action = String(ev.action || 'route');
+  const target = String(ev.target || '');
+  const url = safeActionUrl(ev.url);
+  const title = String(ev.title || ev.label || 'Next step from the agent').slice(0, 160);
+  const note = String(ev.message || '').trim().slice(0, 240);
+  window.__lastAgentAction = { action, target, url, ts: Date.now() };
+  routePanel.hidden = false;
+  routeEyebrow.textContent = action === 'end_call' ? 'Call ended · agent next step' : 'Agent suggestion · next step';
+  routeTitle.textContent = title;
+  routeText.textContent = note || (target === 'menu'
+    ? 'Services and offers confirmed on this business card are below.'
+    : action === 'end_call'
+      ? 'The agent ended the call. Services, chat, and all doors stay available below.'
+      : 'Use a door below or open the confirmed destination.');
+  if (url) {
+    routePrimary.hidden = false;
+    routePrimary.href = url;
+    routePrimary.textContent = String(ev.label || 'Open');
+    if (url.startsWith('#')) {
+      routePrimary.target = '';
+      routePrimary.removeAttribute('target');
+      routePrimary.onclick = (e) => { e.preventDefault(); scrollToTarget(url); };
+    } else if (/^https?:\/\//i.test(url)) {
+      routePrimary.target = '_blank';
+      routePrimary.rel = 'noopener';
+      routePrimary.onclick = null;
+    } else {
+      routePrimary.removeAttribute('target');
+      routePrimary.onclick = null;
+    }
+  } else {
+    routePrimary.hidden = true;
+    routePrimary.onclick = null;
+  }
+  if (url === '#plans') scrollToTarget('#plans');
+  // A menu route immediately brings the offers/menu section into view; an
+  // external/booking page is offered as a prominent button because browsers
+  // block automatic new tabs without a user gesture.
+  if (action === 'end_call' && routePanel) {
+    routePanel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+}
+routeMenu.onclick = () => { scrollToTarget('#plans'); };
+routeChat.onclick = () => { openChat(); };
+routeDismiss.onclick = () => { hideRoutePanel(); };
+// Allows a trusted host page/synthetic check to exercise the same action path
+// the agent uses over the encrypted transcript data channel.
+window.addEventListener('nostlink:action', (e) => {
+  if (e && e.detail && typeof e.detail === 'object') handleAgentAction(e.detail);
+});
 
 if (!agentNpub) { setStatus('Missing ?npub= in URL'); btn.disabled = true; heroCallBtn.disabled = true; throw new Error('no npub'); }
 let agentPubkey;
@@ -1049,7 +1194,7 @@ function subscribeSignals() {
             return;
           }
           cleanup();
-          setUiState('idle', 'Call ended');
+          setUiState('idle', routePanel.hidden ? 'Call ended' : 'Call ended — next step ready');
           setStatus('Call ended');
         }
       }});
@@ -1214,10 +1359,19 @@ muteBtn.onclick = () => {
 avatarMin.onclick = () => { avatarTile.hidden = true; avatarToggle.hidden = false; };
 avatarToggle.onclick = () => { avatarTile.hidden = false; avatarToggle.hidden = true; };
 
-async function startCall() {
+let startingCall = false;
+async function startCall(opts = {}) {
+  if (startingCall) return;
   if (pc || stream) { document.getElementById('liveCall').scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+  startingCall = true;
+  hideRoutePanel();
+  if (autoGate) autoGate.hidden = true;
+  liveCallPanel.classList.add('auto-active');
   initAudioCues();
   btn.disabled = true;
+  if (autoGateBtn) autoGateBtn.disabled = true;
+  avatarTile.hidden = false;
+  avatarCaption.textContent = 'AI avatar · Connecting';
   callTiming.startedAt = performance.now();
   callTiming.offerSentAt = callTiming.answerAt = callTiming.connectedAt = callTiming.firstAudioAt = callTiming.firstVideoAt = callTiming.firstSoundAt = null;
   clearTranscript();
@@ -1255,17 +1409,52 @@ async function startCall() {
     btn.textContent = '📴 Hang up';
     btn.classList.add('hangup');
   } catch (e) {
+    const name = e?.name || '';
     const reason = e?.message ?? e?.toString?.() ?? 'microphone unavailable';
-    console.error('call error', e);
+    const permissionBlocked = opts.auto && (
+      name === 'NotAllowedError' || name === 'SecurityError' ||
+      /permission|denied|not allowed|dismissed|user gesture/i.test(reason)
+    );
+    const noDevice = opts.auto && (
+      name === 'NotFoundError' || name === 'OverconstrainedError' ||
+      /device not found|no.*microphone|requested device/i.test(reason)
+    );
     cleanup();
-    cueError();
-    setUiState('error', 'Error — ' + reason);
+    if (permissionBlocked || noDevice) {
+      // Browsers require a user gesture for microphone permission, and some
+      // desktop/headless devices have no mic at all. Stay in one-tap mode
+      // instead of surfacing a fatal call error on a QR landing.
+      console.warn('auto-call waiting for one-tap microphone:', name || reason);
+      setUiState('idle', noDevice
+        ? 'No microphone found — connect/allow one and tap start'
+        : 'Tap once to allow the microphone and start the call');
+      setStatus(noDevice ? 'Microphone unavailable' : 'Tap to start call');
+      if (autoGate) {
+        autoGateText.textContent = noDevice
+          ? 'No microphone was found on this device. Connect one and tap start — the agent and avatar are ready.'
+          : 'Microphone needs your one tap — then the AI agent answers and the avatar appears.';
+        autoGate.hidden = false;
+      }
+      avatarTile.hidden = false;
+      avatarCaption.textContent = 'AI avatar · Tap to call';
+      liveCallPanel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else {
+      console.error('call error', e);
+      cueError();
+      setUiState('error', 'Error — ' + reason);
+    }
     btn.disabled = false;
+    if (autoGateBtn) autoGateBtn.disabled = false;
+  } finally {
+    startingCall = false;
   }
 }
 btn.onclick = () => {
   if (pc || stream) hangup();
   else startCall();
+};
+if (autoGateBtn) autoGateBtn.onclick = () => {
+  if (!pc && !stream) startCall();
 };
 heroCallBtn.onclick = () => {
   document.getElementById('liveCall').scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1287,6 +1476,8 @@ async function hangup() {
 
 function cleanup() {
   clearRingTimer();
+  liveCallPanel.classList.remove('auto-active');
+  if (autoGate) autoGate.hidden = true;
   if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
   stopUiLoops();
   sub?.close(); sub = null;
@@ -1311,6 +1502,39 @@ function cleanup() {
   micSpeechStarted = false;
 }
 window.addEventListener('beforeunload', () => { if (pc) sendSignal('hangup', { reason: 'page close' }).catch(()=>{}); });
+
+// ---- QR scan landing: auto-open live call + auto-call + avatar -----------
+// A QR scan is expected to land on this company page and start the agent
+// without hunting for a button. Browsers still require microphone permission
+// (and sometimes an audio unlock gesture); when that blocks, the one-tap gate
+// above appears and a single tap starts the same call. ?autocall=0 opts out.
+function unlockAudioOnGesture() {
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  if (remoteAudio && inCall && remoteAudio.paused) remoteAudio.play().catch(() => {});
+  if (autoGate && !autoGate.hidden && (pc || stream)) autoGate.hidden = true;
+}
+window.addEventListener('pointerdown', unlockAudioOnGesture, { passive: true });
+window.addEventListener('keydown', unlockAudioOnGesture, { passive: true });
+
+const AUTO_CALL = params.get('autocall') !== '0';
+let autoCallAttempted = false;
+function attemptAutoCall() {
+  if (!AUTO_CALL || autoCallAttempted) return;
+  autoCallAttempted = true;
+  window.__autoCallAttempted = true;
+  // Open the live-call experience and avatar preview immediately, even if the
+  // browser blocks microphone permission until a tap.
+  liveCallPanel.classList.add('auto-active');
+  document.getElementById('liveCall').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  avatarTile.hidden = false;
+  avatarCaption.textContent = 'AI avatar · Auto-connecting';
+  setTimeout(() => {
+    if (!pc && !stream && !startingCall) startCall({ auto: true });
+  }, 420);
+}
+if (AUTO_CALL) {
+  setTimeout(attemptAutoCall, document.readyState === 'complete' ? 250 : 600);
+}
 </script>
 </body>
 </html>

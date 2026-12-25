@@ -83,6 +83,53 @@ def test_make_synthesizer_managed_lane_prefers_colby_cartesia():
     assert isinstance(synth.parts[1], PiperSynthesizer)
 
 
+def test_make_synthesizer_managed_lane_reads_cartesia_vault_key_file(tmp_path):
+    key_file = tmp_path / "CARTESIA"
+    key_file.write_text("vault-placeholder-key\n")
+    key_file.chmod(0o600)
+    env = {
+        "AGENT_VOICE_TTS": "auto",
+        "AGENT_VOICE_LANE": "managed",
+        "AGENT_VOICE_CARTESIA_KEY_FILE": str(key_file),
+    }
+    with patch.dict(os.environ, env, clear=True):
+        synth = make_synthesizer()
+    assert isinstance(synth, ChainSynthesizer)
+    assert isinstance(synth.parts[0], CartesiaSynthesizer)
+    assert synth.parts[0].voice_id == DEFAULT_CARTESIA_VOICE_ID
+    assert synth.parts[0].model_id == "sonic-2"
+
+
+def test_make_synthesizer_qr_lane_never_uses_cartesia_vault_key_file(tmp_path):
+    key_file = tmp_path / "CARTESIA"
+    key_file.write_text("vault-placeholder-key\n")
+    key_file.chmod(0o600)
+    env = {
+        "AGENT_VOICE_TTS": "auto",
+        "AGENT_VOICE_LANE": "qr",
+        "AGENT_VOICE_CARTESIA_KEY_FILE": str(key_file),
+    }
+    with patch.dict(os.environ, env, clear=True):
+        synth = make_synthesizer()
+    parts = synth.parts if isinstance(synth, ChainSynthesizer) else [synth]
+    assert not any(isinstance(p, CartesiaSynthesizer) for p in parts)
+    assert isinstance(parts[0], PiperSynthesizer)
+
+
+def test_make_synthesizer_managed_lane_refuses_world_readable_cartesia_key_file(tmp_path):
+    key_file = tmp_path / "CARTESIA"
+    key_file.write_text("vault-placeholder-key\n")
+    key_file.chmod(0o644)
+    env = {
+        "AGENT_VOICE_TTS": "cartesia",
+        "AGENT_VOICE_LANE": "managed",
+        "AGENT_VOICE_CARTESIA_KEY_FILE": str(key_file),
+    }
+    with patch.dict(os.environ, env, clear=True):
+        with pytest.raises(RuntimeError, match="CARTESIA_API_KEY"):
+            make_synthesizer()
+
+
 def test_make_synthesizer_cartesia_without_key_fails_closed():
     env = {
         "AGENT_VOICE_TTS": "cartesia",

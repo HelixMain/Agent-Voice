@@ -856,7 +856,7 @@ class VoicePipeline:
                  agent_backend="deepseek", stt_model=None,
                  tts_voice="en-US-AriaNeural", card=None, agent_system=None,
                  history: list | None = None, on_turn=None,
-                 on_transcript=None):
+                 on_transcript=None, on_action=None):
         self.bot_name = bot_name
         self.outbound = outbound
         self.card = card if isinstance(card, dict) else {}
@@ -869,6 +869,9 @@ class VoicePipeline:
         # Optional live transcript callback: receives small JSON-able events
         # for the WebRTC "transcript" data channel (never breaks a turn).
         self.on_transcript = on_transcript
+        # Optional CARD-bounded caller action callback (navigate/end call)
+        # emitted from Gemini Live function calls over the same call's channel.
+        self.on_action = on_action
         self.agent = CardGroundedAgent(
             bot_name, agent_backend, card=card, system=agent_system,
             history=self.history)
@@ -889,7 +892,7 @@ class VoicePipeline:
         try:
             from .gemini_live import live_config_from_env
             self._live_cfg = live_config_from_env(
-                self.agent.system, self._opening_line())
+                self.agent.system, self._opening_line(), card=self.card)
             if self._live_cfg is not None:
                 self._live_state = "idle"
         except Exception as _live_err:
@@ -943,6 +946,31 @@ class VoicePipeline:
         if event is not None:
             event.set()
 
+    def _on_live_tool_call(self, event: dict) -> None:
+        """Relay a CARD-bounded agent action (route/end call) to the caller."""
+        if not isinstance(event, dict):
+            return
+        cb = self.on_action
+        if cb is not None:
+            try:
+                cb(event)
+            except Exception as exc:
+                log.warning("[%s] live action callback failed: %s",
+                            self.bot_name, type(exc).__name__)
+        elif self.on_transcript is not None:
+            try:
+                self.on_transcript(event)
+            except Exception as exc:
+                log.warning("[%s] live action transcript fallback failed: %s",
+                            self.bot_name, type(exc).__name__)
+        log.info("[%s] gemini live action: action=%s target=%s",
+                 self.bot_name, event.get("action", "-"),
+                 event.get("target", "-"))
+
+    def set_action_callback(self, callback) -> None:
+        """Point agent actions at the current call's delivery callback."""
+        self.on_action = callback
+
     def _on_live_turn_complete(self, turn: dict) -> None:
         self._live_last_turn = turn
         self._live_last_timing = turn
@@ -987,13 +1015,22 @@ class VoicePipeline:
             self._live_first_audio.clear()
             try:
                 from .gemini_live import GeminiLiveSession
-                session = GeminiLiveSession(
-                    self._live_cfg,
+                import inspect as _inspect
+                live_kwargs = dict(
                     on_audio=self._on_live_audio,
                     on_turn_complete=self._on_live_turn_complete,
                     on_interrupted=self._on_live_interrupted,
                     on_error=self._on_live_error,
                 )
+                try:
+                    _params = _inspect.signature(GeminiLiveSession).parameters
+                    if ("on_tool_call" in _params
+                            or any(p.kind == _inspect.Parameter.VAR_KEYWORD
+                                   for p in _params.values())):
+                        live_kwargs["on_tool_call"] = self._on_live_tool_call
+                except (TypeError, ValueError):
+                    live_kwargs["on_tool_call"] = self._on_live_tool_call
+                session = GeminiLiveSession(self._live_cfg, **live_kwargs)
                 await session.start()
             except Exception as exc:
                 self._live_state = "failed"

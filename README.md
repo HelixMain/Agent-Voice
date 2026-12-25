@@ -11,8 +11,13 @@ configuration, and known limits.
 ## How a call works
 
 1. Caller opens `caller/index.html?npub=<agent npub>` in a browser.
-   Missing or malformed `?npub=` refuses immediately; an unknown valid
-   npub rings for 20 seconds and then fails closed with a clear status.
+   A QR-scan landing auto-opens the live-call panel and attempts to start
+   the call automatically (`?autocall=0` opts out). Browsers still require
+   microphone permission and may require one user gesture: when permission
+   or a device blocks the automatic attempt, a one-tap Start gate appears
+   and the same call starts on that tap. Missing or malformed `?npub=`
+   refuses immediately; an unknown valid npub rings for 20 seconds and
+   then fails closed with a clear status.
 2. A WebRTC offer is sent as an encrypted, gift-wrapped Nostr event
    via the configured relays (default `wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io`).
 3. `agent_voice.endpoint` answers, completes the aiortc handshake, and
@@ -31,7 +36,19 @@ configuration, and known limits.
      activated by the QR service.
 5. With `AGENT_VOICE_VIDEO=placeholder`, the same call carries a free,
    local, AI-labelled animated orb tile driven by the agent's outbound
-   speech amplitude (no model, network request or credits).
+   speech amplitude (no model, network request or credits). The caller
+   page shows it in the `AI avatar` tile on the same QR scan/call.
+6. In the Gemini Live QR lane, the agent can call two CARD-bounded tools:
+   `navigate_caller` (route to a confirmed `website`, `menu`, `booking`,
+   or owner `contact` destination) and `end_call` (optional confirmed
+   destination after a goodbye). Targets are built only from the public
+   CARD (`identity.website`, `menu_url`, `booking_url`/`booking.url`,
+   `identity.email`, offerings -> `#plans`). Actions travel as
+   `{"type":"action",...}` over the same encrypted WebRTC transcript data
+   channel; `end_call` sends a terminal Nostr hangup after queued goodbye
+   audio. Missing destinations (e.g. a booking URL absent from the CARD)
+   are never invented — the agent reports the gap and offers confirmed
+   contact/website instead. Doors and the CARD menu stay visible below.
 
 An optional HTTP bridge (`AGENT_VOICE_HTTP_PORT`) exposes
 `GET /health`, `GET /prompt`, and `POST /chat` for callers that cannot
@@ -67,6 +84,7 @@ src/agent_voice/
     endpoint.py       Relay subscription + WebRTC media endpoint
     pipeline.py       Segmentation, STT, CARD-grounded LLM, TTS glue
     gemini_live.py    QR/WebRTC Gemini Live session + Vault key-file resolver
+    caller_actions.py CARD-bounded agent navigation/end-call tools
     lead_hook.py      Lead detection + loopback-first webhook delivery
     tts.py            Piper (local) TTS with lane-gated Cartesia/edge fallback
     pronunciation.py  Piper text normalisation
@@ -123,8 +141,11 @@ Key environment variables: `AGENT_VOICE_SECKEY`, `AGENT_VOICE_STATE`,
   even when `CARTESIA_API_KEY` exists.
 - **SIP/managed** (`AGENT_VOICE_LANE=managed|sip|layer3`): Cartesia Colby
   (`18f8d87b-0da9-4efa-b504-4580e303f7db`, `sonic-2`) is selected first when
-  `CARTESIA_API_KEY` is present, with Piper fallback. This lane is not wired
-  into the QR HTTP/WebRTC service.
+  the NostLink Vault key file (`AGENT_VOICE_CARTESIA_KEY_FILE`, mode `0600`)
+  or `CARTESIA_API_KEY` is present, with Piper fallback. The QR/WebRTC lane
+  never reads the Vault file or selects Cartesia. This TTS lane is not wired
+  into the live QR HTTP/WebRTC service; the FreeSWITCH SIP gateway still lacks
+  an agent-voice media bridge.
 
 Provider keys stay server-side and out of git/systemd values:
 

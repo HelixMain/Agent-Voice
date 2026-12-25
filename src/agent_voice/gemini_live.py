@@ -135,7 +135,8 @@ def live_status() -> dict:
     }
 
 
-def build_live_system_prompt(base_prompt: str, opening: str | None = None) -> str:
+def build_live_system_prompt(base_prompt: str, opening: str | None = None,
+                            action_hint: str | None = None) -> str:
     """Keep the CARD prompt intact and add concise live-call instructions."""
     lines = [base_prompt.strip(), "", "Live call mode instructions:"]
     lines.append(
@@ -145,6 +146,8 @@ def build_live_system_prompt(base_prompt: str, opening: str | None = None) -> st
         "- Follow the PRICE RULE and the CARD grounding rules above exactly. "
         "If the card does not confirm something, say so and offer the card's "
         "handoff; never invent facts or prices.")
+    if action_hint:
+        lines.append(action_hint)
     if opening:
         lines.append(
             f'- When the system sends "[CALL CONNECTED]", say this opening line '
@@ -157,13 +160,17 @@ class GeminiLiveConfig:
 
     def __init__(self, *, api_key: str, model: str, voice: str,
                  system_prompt: str, opening_line: str | None = None,
-                 ws_url: str | None = None):
+                 ws_url: str | None = None,
+                 available_targets: dict | None = None,
+                 tool_declarations: list | None = None):
         self._api_key = api_key
         self.model = model
         self.voice = voice
         self.system_prompt = system_prompt
         self.opening_line = opening_line
         self.ws_url = ws_url
+        self.available_targets = dict(available_targets or {})
+        self.tool_declarations = list(tool_declarations or [])
 
     def __repr__(self) -> str:  # never leak key through debug formatting
         return (f"GeminiLiveConfig(model={self.model!r}, voice={self.voice!r}, "
@@ -171,7 +178,8 @@ class GeminiLiveConfig:
 
 
 def live_config_from_env(base_prompt: str, opening_line: str | None = None,
-                         ws_url: str | None = None) -> GeminiLiveConfig | None:
+                         ws_url: str | None = None,
+                         card: dict | None = None) -> GeminiLiveConfig | None:
     """Build Gemini Live config when the QR lane explicitly selects it.
 
     Missing key is reported by the caller (which then keeps Piper fallback);
@@ -192,13 +200,19 @@ def live_config_from_env(base_prompt: str, opening_line: str | None = None,
     model = os.environ.get(GEMINI_LIVE_MODEL_ENV, "").strip() or DEFAULT_MODEL
     voice = os.environ.get(GEMINI_LIVE_VOICE_ENV, "").strip() or DEFAULT_VOICE
     resolved_url = ws_url or os.environ.get(GEMINI_LIVE_WS_URL_ENV, "").strip() or DEFAULT_WS_URL
+    from .caller_actions import (action_system_hint, resolve_available_targets,
+                                 tool_declarations)
+    available = resolve_available_targets(card)
     return GeminiLiveConfig(
         api_key=key,
         model=model,
         voice=voice,
-        system_prompt=build_live_system_prompt(base_prompt, opening_line),
+        system_prompt=build_live_system_prompt(
+            base_prompt, opening_line, action_system_hint(available)),
         opening_line=opening_line,
         ws_url=resolved_url,
+        available_targets=available,
+        tool_declarations=tool_declarations(available),
     )
 
 
@@ -245,6 +259,7 @@ class GeminiLiveSession:
         on_turn_complete=None,
         on_interrupted=None,
         on_error=None,
+        on_tool_call=None,
         connect_factory=None,
     ):
         self.config = config
@@ -252,6 +267,7 @@ class GeminiLiveSession:
         self._on_turn_complete = on_turn_complete
         self._on_interrupted = on_interrupted
         self._on_error = on_error
+        self._on_tool_call = on_tool_call
         self._connect_factory = connect_factory
 
         self._ws = None
@@ -339,6 +355,10 @@ class GeminiLiveSession:
                 "inputAudioTranscription": {},
             }
         }
+        if self.config.tool_declarations:
+            setup["setup"]["tools"] = [
+                {"functionDeclarations": self.config.tool_declarations}
+            ]
         try:
             await ws.send(json.dumps(setup))
             raw = await asyncio.wait_for(ws.recv(), timeout=15.0)
@@ -498,6 +518,94 @@ class GeminiLiveSession:
             except Exception as exc:
                 log.warning("gemini interrupted callback failed: %s", exc)
 
+    def _handle_tool_call(self, tc: dict) -> None:
+        """Execute CARD-bounded navigation/end-call tools and reply to Gemini.
+
+        Arguments are validated against the declared routes. Nothing is
+        fabricated: unknown or unconfirmed targets return an error result.
+        Only action category/target is logged, never caller text or keys.
+        """
+        calls = tc.get("functionCalls") or tc.get("function_calls") or []
+        if not isinstance(calls, list) or not calls:
+            return
+        responses = []
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            name = str(call.get("name") or "")
+            call_id = str(call.get("id") or "")
+            args = call.get("args") or call.get("arguments") or {}
+            if not isinstance(args, dict):
+                args = {}
+            response: dict = {"ok": False}
+            event: dict | None = None
+            if name == "navigate_caller":
+                target = str(args.get("target") or "").strip()
+                route = self.config.available_targets.get(target)
+                if route:
+                    event = {
+                        "type": "action",
+                        "action": "route",
+                        "target": route["target"],
+                        "url": route["url"],
+                        "label": route["label"],
+                        "title": route["title"],
+                        "message": str(args.get("reason") or "")[:240],
+                    }
+                    response = {"ok": True, "routed_to": target,
+                                "url": route["url"]}
+                else:
+                    response = {
+                        "ok": False,
+                        "error": "target not confirmed on CARD; do not invent destinations",
+                    }
+            elif name == "end_call":
+                event = {
+                    "type": "action",
+                    "action": "end_call",
+                    "message": str(args.get("reason") or "call ended by agent")[:240],
+                }
+                route_target = str(args.get("route_to") or "").strip()
+                if route_target:
+                    route = self.config.available_targets.get(route_target)
+                    if route:
+                        event.update({
+                            "target": route["target"],
+                            "url": route["url"],
+                            "label": route["label"],
+                            "title": route["title"],
+                        })
+                        response = {"ok": True, "ending_call": True,
+                                    "routed_to": route_target}
+                    else:
+                        response = {
+                            "ok": True,
+                            "ending_call": True,
+                            "route_error": "requested route not confirmed on CARD",
+                        }
+                else:
+                    response = {"ok": True, "ending_call": True}
+            else:
+                response = {"ok": False, "error": "unknown tool"}
+
+            if event is not None and self._on_tool_call is not None:
+                try:
+                    self._on_tool_call(event)
+                except Exception as exc:
+                    log.warning("gemini tool action callback failed: %s",
+                                type(exc).__name__)
+            log.info("gemini live tool call: name=%s action=%s ok=%s",
+                     name or "unknown",
+                     (event or {}).get("action", "none"),
+                     "1" if response.get("ok") else "0")
+            responses.append({
+                "id": call_id,
+                "name": name,
+                "response": response,
+            })
+        if responses:
+            self._enqueue({"toolResponse": {"functionResponses": responses}})
+
     def _handle_server_content(self, sc: dict) -> None:
         if sc.get("interrupted"):
             self._handle_interrupted()
@@ -635,6 +743,8 @@ class GeminiLiveSession:
                 if msg.get("goAway"):
                     self._fail("server sent goAway")
                     return
+                if "toolCall" in msg and isinstance(msg["toolCall"], dict):
+                    self._handle_tool_call(msg["toolCall"])
                 if "serverContent" in msg and isinstance(msg["serverContent"], dict):
                     self._handle_server_content(msg["serverContent"])
                 elif msg.get("setupComplete") is not None:
